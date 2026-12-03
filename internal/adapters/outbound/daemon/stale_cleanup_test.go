@@ -350,26 +350,25 @@ func TestStaleCleanupUnrelatedPIDIsNeverSignalled(t *testing.T) {
 	}
 
 	status, err := Status(Proxy)
-	if err != nil {
-		t.Fatal(err)
+	if err == nil {
+		t.Fatalf("Status accepted an unrelated PID: %+v", status)
 	}
-	if status.Running || !strings.Contains(strings.ToLower(status.Message), "identity mismatch") {
+	if status.Running || !strings.Contains(strings.ToLower(status.Message), "identity") {
 		t.Fatalf("unrelated PID status = %+v", status)
 	}
 	assertFixtureAlive(t, fixture)
-	if pidFileExists(t) {
-		t.Fatal("mismatched identity state was not cleaned up")
+	if !pidFileExists(t) {
+		t.Fatal("Status removed the pid file of a live unrelated PID")
 	}
 
 	if err := writePidFile(Proxy, info); err != nil {
 		t.Fatal(err)
 	}
-	stopped, err := Stop(Proxy)
-	if err != nil {
-		t.Fatal(err)
+	if _, err := Stop(Proxy); err == nil || !strings.Contains(strings.ToLower(err.Error()), "identity") {
+		t.Fatalf("Stop on an unrelated PID = %v, want an identity refusal", err)
 	}
-	if stopped.Running || !strings.Contains(strings.ToLower(stopped.Message), "identity") {
-		t.Fatalf("Stop on an unrelated PID = %+v", stopped)
+	if !pidFileExists(t) {
+		t.Fatal("Stop removed the pid file of an unrelated PID; state must be kept for inspection")
 	}
 	assertFixtureAlive(t, fixture)
 }

@@ -17,6 +17,11 @@ import (
 
 func TestIdentityHoldProcess(t *testing.T) {
 	if os.Getenv("PI_SWITCH_TEST_HOLD_PROCESS") == "1" {
+		if path := os.Getenv("PI_SWITCH_TEST_HOLD_PROCESS_READY"); path != "" {
+			if err := os.WriteFile(path, []byte("ready"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
 		select {}
 	}
 }
@@ -47,8 +52,9 @@ func TestIsAlivePIDBoundsAndChildExit(t *testing.T) {
 
 func startIdentityHoldProcess(t *testing.T) (uint32, <-chan struct{}) {
 	t.Helper()
+	ready := filepath.Join(t.TempDir(), "ready")
 	cmd := exec.Command(os.Args[0], "-test.run=^TestIdentityHoldProcess$")
-	cmd.Env = append(os.Environ(), "PI_SWITCH_TEST_HOLD_PROCESS=1")
+	cmd.Env = append(os.Environ(), "PI_SWITCH_TEST_HOLD_PROCESS=1", "PI_SWITCH_TEST_HOLD_PROCESS_READY="+ready)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +71,22 @@ func startIdentityHoldProcess(t *testing.T) (uint32, <-chan struct{}) {
 			<-exited
 		}
 	})
-	return uint32(cmd.Process.Pid), exited
+	// Wait until the child runs its own test function: only then has exec
+	// completed and /proc/<pid>/exe stopped changing, so the identity read below
+	// cannot fall inside the exec transition and look unreadable to Stop.
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(ready); err == nil {
+			return uint32(cmd.Process.Pid), exited
+		}
+		select {
+		case <-exited:
+			t.Fatal("hold process exited before becoming ready")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	t.Fatal("hold process did not become ready")
+	return 0, exited
 }
 
 func assertProcessSurvived(t *testing.T, pid uint32, exited <-chan struct{}) {
@@ -89,16 +110,23 @@ func TestLegacyPIDStateIsNotManagedOrStopped(t *testing.T) {
 		t.Fatal(err)
 	}
 	status, err := Status(Proxy)
-	if err != nil || status.Running {
-		t.Fatalf("Status(%+v) = %+v, %v", info, status, err)
+	if err == nil || status.Running || !strings.Contains(strings.ToLower(status.Message), "identity") {
+		t.Fatalf("Status(%+v) = %+v, %v; want an unconfirmed-identity result", info, status, err)
+	}
+	if _, statErr := os.Stat(pidPath(Proxy)); statErr != nil {
+		t.Fatalf("Status removed the pid file of a legacy PID: %v", statErr)
 	}
 	assertProcessSurvived(t, pid, exited)
 	if err := writePidFile(Proxy, info); err != nil {
 		t.Fatal(err)
 	}
-	stopped, err := Stop(Proxy)
-	if err != nil || stopped.Running {
-		t.Fatalf("Stop(%+v) = %+v, %v", info, stopped, err)
+	// A legacy PID without identity is alive but cannot be tied to this daemon;
+	// Stop must refuse and keep the state instead of silently dropping it.
+	if _, err := Stop(Proxy); err == nil {
+		t.Fatalf("Stop(%+v) succeeded for a legacy PID without identity", info)
+	}
+	if _, statErr := os.Stat(pidPath(Proxy)); statErr != nil {
+		t.Fatalf("Stop removed the pid file of an unconfirmed legacy PID: %v", statErr)
 	}
 	assertProcessSurvived(t, pid, exited)
 }
@@ -190,14 +218,14 @@ func TestStatusRejectsReusedPIDIdentity(t *testing.T) {
 	}
 
 	result, err := Status(Proxy)
-	if err != nil {
-		t.Fatal(err)
+	if err == nil {
+		t.Fatalf("Status accepted a reused PID identity: %+v", result)
 	}
 	if result.Running || !strings.Contains(strings.ToLower(result.Message), "identity") {
 		t.Fatalf("reused pid must not be reported as managed daemon: %+v", result)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "proxy.pid")); !os.IsNotExist(err) {
-		t.Fatalf("mismatched pid file should be removed, stat err=%v", err)
+	if _, statErr := os.Stat(filepath.Join(dir, "proxy.pid")); statErr != nil {
+		t.Fatalf("Status removed the pid file of an unconfirmed live PID: %v", statErr)
 	}
 }
 

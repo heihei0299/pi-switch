@@ -83,6 +83,11 @@ func waitForPIDFDExit(pidfd int, timeout time.Duration) (bool, error) {
 
 func forceKillWithPIDFD(s Service, info DaemonInfo, pidfd int) (bool, error) {
 	if !managedProcess(info) {
+		if processGone(info.Pid) {
+			// The process died while the caller was deciding to escalate; the
+			// pidfd will report the exit, and there is nothing left to kill.
+			return false, nil
+		}
 		return false, fmt.Errorf("PID %d identity changed; refusing to force-kill %s daemon", info.Pid, s.Label)
 	}
 	if err := unix.PidfdSendSignal(pidfd, unix.SIGKILL, nil, 0); err != nil {
@@ -131,7 +136,10 @@ func waitForManagedExit(s Service, info DaemonInfo, timeout time.Duration) (stop
 		return 0, fmt.Errorf("cannot wait for %s PID %d: %w", s.Label, info.Pid, err)
 	}
 	defer unix.Close(pidfd)
-	if !managedProcess(info) {
+	// A zombie no longer exposes /proc/<pid>/exe, so identity cannot be read
+	// even though the pidfd will report the exit. Let the poll decide instead of
+	// calling a dead process an unconfirmed identity.
+	if !managedProcess(info) && !processGone(info.Pid) {
 		return stopWaitIdentityChanged, nil
 	}
 	exited, err := waitForPIDFDExit(pidfd, timeout)
@@ -142,6 +150,9 @@ func waitForManagedExit(s Service, info DaemonInfo, timeout time.Duration) (stop
 		return stopWaitExited, nil
 	}
 	if !managedProcess(info) {
+		if processGone(info.Pid) {
+			return stopWaitExited, nil
+		}
 		return stopWaitIdentityChanged, nil
 	}
 	return stopWaitTimeout, nil

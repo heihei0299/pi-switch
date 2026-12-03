@@ -103,6 +103,34 @@ func isAlive(pid uint32) bool {
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
+// processGone reports whether pid no longer names a live task. A zombie still
+// answers kill(pid, 0), so the state field of /proc/<pid>/stat decides. An
+// unreadable stat (e.g. hidepid) counts as "not gone": an unverifiable process
+// must never be reported as exited.
+func processGone(pid uint32) bool {
+	if pid == 0 || pid > 2_147_483_647 {
+		return true
+	}
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return os.IsNotExist(err)
+	}
+	end := strings.LastIndexByte(string(data), ')')
+	if end < 0 {
+		return false
+	}
+	fields := strings.Fields(string(data)[end+1:])
+	if len(fields) == 0 {
+		return false
+	}
+	switch fields[0] {
+	case "Z", "X", "x":
+		return true
+	default:
+		return false
+	}
+}
+
 func checkHealth(host string, port uint16, attempts int) bool {
 	for i := 0; i < attempts; i++ {
 		addr := net.JoinHostPort(host, strconv.Itoa(int(port)))
@@ -230,10 +258,20 @@ func processIdentity(pid uint32) ProcessIdentity {
 	return identity
 }
 
+// exeDeletedSuffix is what the kernel appends to /proc/<pid>/exe once the
+// executable inode has been unlinked (a package upgrade, or a daemon that
+// removes its own binary). The starttime token in processIdentityMatches still
+// pins the process instance, so the recorded path and its deleted form name the
+// same executable; without this, Stop would lose a live daemon's handle and
+// report a false success.
+const exeDeletedSuffix = " (deleted)"
+
 func sameExecutable(left, right string) bool {
 	if left == "" || right == "" {
 		return left == right
 	}
+	left = strings.TrimSuffix(left, exeDeletedSuffix)
+	right = strings.TrimSuffix(right, exeDeletedSuffix)
 	leftResolved, leftErr := filepath.EvalSymlinks(left)
 	rightResolved, rightErr := filepath.EvalSymlinks(right)
 	if leftErr == nil {
@@ -638,24 +676,29 @@ func Stop(s Service) (DaemonResult, error) {
 		return DaemonResult{Running: false, Pid: &info.Pid, Message: message}, nil
 	}
 	if !managedProcess(*info) {
-		removePidFileIfPID(s, info.Pid)
-		return DaemonResult{Running: false, Pid: &info.Pid, Message: fmt.Sprintf("PID %d identity does not match managed %s daemon; refusing to stop it and cleaned up state", info.Pid, s.Label)}, nil
+		if processGone(info.Pid) {
+			removePidFileIfPID(s, info.Pid)
+			return DaemonResult{Running: false, Pid: &info.Pid, Message: fmt.Sprintf("PID %d already exited (cleaned up stale PID)", info.Pid)}, nil
+		}
+		return DaemonResult{}, unconfirmedIdentityError(s, *info)
 	}
 	sent, err := signalManagedProcess(s, *info)
 	if err != nil {
 		return DaemonResult{}, err
 	}
 	if !sent {
+		if !processGone(info.Pid) {
+			return DaemonResult{}, unconfirmedIdentityError(s, *info)
+		}
 		removePidFileIfPID(s, info.Pid)
-		return DaemonResult{Running: false, Pid: &info.Pid, Message: fmt.Sprintf("PID %d exited or changed identity; refusing to stop it and cleaned up state", info.Pid)}, nil
+		return DaemonResult{Running: false, Pid: &info.Pid, Message: fmt.Sprintf("PID %d exited before the stop request (cleaned up stale PID)", info.Pid)}, nil
 	}
 	waited, err := waitForManagedExit(s, *info, stopGracePeriod)
 	if err != nil {
 		return DaemonResult{}, err
 	}
 	if waited == stopWaitIdentityChanged {
-		removePidFileIfPID(s, info.Pid)
-		return DaemonResult{Running: false, Pid: &info.Pid, Message: fmt.Sprintf("PID %d is no longer the managed %s daemon; it was left untouched and state was cleaned up", info.Pid, s.Label)}, nil
+		return DaemonResult{}, unconfirmedIdentityError(s, *info)
 	}
 	forced := false
 	if waited == stopWaitTimeout {
@@ -677,6 +720,18 @@ func Stop(s Service) (DaemonResult, error) {
 
 func forceKillManagedProcess(s Service, info DaemonInfo) (bool, error) {
 	return forceKillProcess(s, info)
+}
+
+// unconfirmedIdentityMessage names a live PID that can no longer be tied to the
+// pidfile's recorded executable and starttime. Reporting success or deleting the
+// pidfile in this state is the B10 false success: the process may still be the
+// daemon that owns the port, just no longer verifiable.
+func unconfirmedIdentityMessage(s Service, info DaemonInfo) string {
+	return fmt.Sprintf("PID %d is alive but its identity cannot be confirmed as the managed %s daemon (recorded executable and starttime do not both match)", info.Pid, s.Label)
+}
+
+func unconfirmedIdentityError(s Service, info DaemonInfo) error {
+	return fmt.Errorf("%s; refusing to stop it and keeping state", unconfirmedIdentityMessage(s, info))
 }
 
 // unmanagedListenerNote names a listener on info's port that is not the managed
@@ -712,8 +767,15 @@ func Status(s Service) (DaemonResult, error) {
 		return DaemonResult{Running: false, Pid: &info.Pid, Message: message}, nil
 	}
 	if !managedProcess(*info) {
+		// A live PID that cannot be tied to the recorded executable and
+		// starttime is not stale state: deleting the pidfile here would be the
+		// same false cleanup Stop now refuses. Only a confirmed exit is cleaned.
+		if !processGone(info.Pid) {
+			message := unconfirmedIdentityMessage(s, *info) + "; state is kept"
+			return DaemonResult{Running: false, Pid: &info.Pid, Message: message}, errors.New(message)
+		}
 		removePidFileIfPID(s, info.Pid)
-		return DaemonResult{Running: false, Pid: &info.Pid, Message: fmt.Sprintf("%s daemon PID %d identity mismatch; unmanaged listener state cleaned up", s.Label, info.Pid)}, nil
+		return DaemonResult{Running: false, Pid: &info.Pid, Message: fmt.Sprintf("PID %d already exited (cleaned up stale PID)", info.Pid)}, nil
 	}
 	running := DaemonResult{Running: true, Pid: &info.Pid, Host: &info.Host, Port: &info.Port, StartedAt: &info.StartedAt}
 	if !managedHealth(*info, 2) {
