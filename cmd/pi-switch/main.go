@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -1150,8 +1151,7 @@ func configShowJSON(cfg domainconfig.PiSwitchConfig) ([]byte, error) {
 // cased and stripped of separators first, so apiKey, api_key and the header
 // "X-API-Key" all match; the suffix test keeps maxTokens a numeric limit.
 func credentialKey(key string) bool {
-	k := strings.ToLower(key)
-	k = strings.NewReplacer("-", "", "_", "", ".", "").Replace(k)
+	k := normalizeCredentialKey(key)
 	switch {
 	case strings.HasSuffix(k, "apikey"),
 		strings.HasSuffix(k, "password"),
@@ -1166,25 +1166,126 @@ func credentialKey(key string) bool {
 	return false
 }
 
+func normalizeCredentialKey(key string) string {
+	return strings.NewReplacer("-", "", "_", "", ".", "").Replace(strings.ToLower(key))
+}
+
+// headerCredentialKey applies the looser name rules that only make sense for a
+// header name or a query parameter: gateways carry the credential in vendor
+// spellings such as Ocp-Apim-Subscription-Key or X-Secret-Key, which no fixed
+// field suffix covers. Field names keep the strict rule, so a plain config key
+// called "key" is not hidden.
+func headerCredentialKey(key string) bool {
+	if credentialKey(key) {
+		return true
+	}
+	k := normalizeCredentialKey(key)
+	switch {
+	case strings.HasSuffix(k, "key"),
+		strings.Contains(k, "auth"),
+		strings.Contains(k, "subscription"),
+		strings.Contains(k, "signature"),
+		strings.Contains(k, "session"):
+		return true
+	}
+	return false
+}
+
 // redactSecrets walks the marshaled tree instead of the typed config so a
 // credential added anywhere (profile, upstream, header map) is covered.
 func redactSecrets(v interface{}) interface{} {
+	return redactNode(v, false)
+}
+
+// redactNode carries whether the current map is a headers map, because header
+// names are judged with the looser rules above.
+func redactNode(v interface{}, inHeaders bool) interface{} {
 	switch node := v.(type) {
 	case map[string]interface{}:
 		for key, val := range node {
-			if val != nil && credentialKey(key) {
+			credential := credentialKey(key)
+			if inHeaders {
+				credential = headerCredentialKey(key)
+			}
+			if val != nil && credential {
 				node[key] = "***"
 				continue
 			}
-			node[key] = redactSecrets(val)
+			node[key] = redactNode(val, strings.EqualFold(key, "headers"))
 		}
 		return node
 	case []interface{}:
 		for i, item := range node {
-			node[i] = redactSecrets(item)
+			node[i] = redactNode(item, false)
 		}
 		return node
+	case string:
+		return redactSecretText(node)
 	default:
 		return v
 	}
+}
+
+var pemPrivateKeyBlock = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)`)
+
+// redactSecretText covers credentials that ride inside a value instead of
+// under a credential-shaped key: a PEM private key block, or a URL whose
+// userinfo or query string carries a key/token/secret.
+func redactSecretText(s string) string {
+	if pemPrivateKeyBlock.MatchString(s) {
+		return "***"
+	}
+	if redacted, ok := redactURLText(s); ok {
+		return redacted
+	}
+	return s
+}
+
+// redactURLText rewrites only the credential parts of a URL, so the document
+// still names its gateway and keeps non-credential parameters readable.
+func redactURLText(s string) (string, bool) {
+	schemeEnd := strings.Index(s, "://")
+	if schemeEnd < 0 {
+		return s, false
+	}
+	prefix, rest := s[:schemeEnd+3], s[schemeEnd+3:]
+	authorityEnd := strings.IndexAny(rest, "/?#")
+	authority, tail := rest, ""
+	if authorityEnd >= 0 {
+		authority, tail = rest[:authorityEnd], rest[authorityEnd:]
+	}
+	changed := false
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		if strings.Contains(authority[:at], ":") {
+			authority = "***:***" + authority[at:]
+		} else {
+			authority = "***" + authority[at:]
+		}
+		changed = true
+	}
+	path, fragment := tail, ""
+	if i := strings.Index(path, "#"); i >= 0 {
+		path, fragment = path[:i], path[i:]
+	}
+	if i := strings.Index(path, "?"); i >= 0 {
+		params := strings.Split(path[i+1:], "&")
+		for j, param := range params {
+			eq := strings.Index(param, "=")
+			if eq < 0 {
+				// A bare parameter carries no value, so there is nothing to mask
+				// and its shape must not change.
+				continue
+			}
+			name := param[:eq]
+			if headerCredentialKey(name) {
+				params[j] = name + "=***"
+				changed = true
+			}
+		}
+		path = path[:i+1] + strings.Join(params, "&")
+	}
+	if !changed {
+		return s, false
+	}
+	return prefix + authority + path + fragment, true
 }
