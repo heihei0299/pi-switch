@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -503,7 +504,12 @@ func handleProvider(args []string) int {
 			fmt.Println("No profiles.")
 			return 0
 		}
+		names := make([]string, 0, len(cfg.Profiles))
 		for name := range cfg.Profiles {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
 			mark := " "
 			if cfg.Current != nil && *cfg.Current == name {
 				mark = "*"
@@ -1009,8 +1015,26 @@ func handleConfigCLI(args []string) int {
 	}
 	cfgPath := config.ResolvePath()
 	switch args[0] {
-	case "show", "path":
+	case "path":
 		fmt.Println(cfgPath)
+	case "show":
+		// The loader falls back to the built-in default when the file is absent,
+		// so printing that would report a config that is not on disk.
+		if _, statErr := os.Stat(cfgPath); errors.Is(statErr, os.ErrNotExist) {
+			fmt.Fprintf(os.Stderr, "config show: %s does not exist\n", cfgPath)
+			return 1
+		}
+		cfg, _, err := bootstrap.LoadConfig(cfgPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "config show: %v\n", err)
+			return 1
+		}
+		out, err := configShowJSON(cfg)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "config show: %v\n", err)
+			return 1
+		}
+		fmt.Println(string(out))
 	case "validate":
 		// Strict reading now surfaces corruption directly, so the probe can rely
 		// on the loader instead of validating the raw bytes itself.
@@ -1033,4 +1057,61 @@ func handleConfigCLI(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// configShowJSON renders the config for `config show` with every credential
+// replaced, so the command can be pasted into a ticket without leaking keys.
+func configShowJSON(cfg domainconfig.PiSwitchConfig) ([]byte, error) {
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, err
+	}
+	var doc interface{}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, err
+	}
+	return json.MarshalIndent(redactSecrets(doc), "", "  ")
+}
+
+// credentialKey matches JSON keys that name a credential. The name is lower
+// cased and stripped of separators first, so apiKey, api_key and the header
+// "X-API-Key" all match; the suffix test keeps maxTokens a numeric limit.
+func credentialKey(key string) bool {
+	k := strings.ToLower(key)
+	k = strings.NewReplacer("-", "", "_", "", ".", "").Replace(k)
+	switch {
+	case strings.HasSuffix(k, "apikey"),
+		strings.HasSuffix(k, "password"),
+		strings.HasSuffix(k, "passwd"),
+		strings.HasSuffix(k, "secret"),
+		strings.HasSuffix(k, "token"),
+		strings.HasSuffix(k, "authorization"),
+		strings.HasSuffix(k, "cookie"),
+		strings.HasSuffix(k, "credential"):
+		return true
+	}
+	return false
+}
+
+// redactSecrets walks the marshaled tree instead of the typed config so a
+// credential added anywhere (profile, upstream, header map) is covered.
+func redactSecrets(v interface{}) interface{} {
+	switch node := v.(type) {
+	case map[string]interface{}:
+		for key, val := range node {
+			if val != nil && credentialKey(key) {
+				node[key] = "***"
+				continue
+			}
+			node[key] = redactSecrets(val)
+		}
+		return node
+	case []interface{}:
+		for i, item := range node {
+			node[i] = redactSecrets(item)
+		}
+		return node
+	default:
+		return v
+	}
 }
