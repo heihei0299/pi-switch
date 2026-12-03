@@ -10,6 +10,16 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// Process-control boundaries. waitManagedExitFn is the SIGKILL exit
+// confirmation; sendManagedSignalFn is the signal send. Both default to the
+// real syscalls and are only replaced by tests, which is the only way to
+// exercise "the kill was sent but its exit could not be confirmed" — a state a
+// SIGKILL-able process cannot be kept in. Production behaviour is unchanged.
+var (
+	waitManagedExitFn   = waitForPIDFDExit
+	sendManagedSignalFn = unix.PidfdSendSignal
+)
+
 func signalManagedProcess(s Service, info DaemonInfo) (bool, error) {
 	// A pidfd keeps the identity check and graceful signal bound to the same process.
 	pidfd, err := unix.PidfdOpen(int(info.Pid), 0)
@@ -30,7 +40,7 @@ func signalManagedProcess(s Service, info DaemonInfo) (bool, error) {
 	// SIGTERM is the graceful stop request. A SIGSTOPped process cannot act on
 	// it, so Stop escalates to SIGKILL after stopGracePeriod; the signal alone
 	// never counts as a stop.
-	if err := unix.PidfdSendSignal(pidfd, unix.SIGTERM, nil, 0); err != nil {
+	if err := sendManagedSignalFn(pidfd, unix.SIGTERM, nil, 0); err != nil {
 		if errors.Is(err, unix.ESRCH) {
 			return false, nil
 		}
@@ -90,7 +100,7 @@ func forceKillWithPIDFD(s Service, info DaemonInfo, pidfd int) (bool, error) {
 		}
 		return false, fmt.Errorf("PID %d identity changed; refusing to force-kill %s daemon", info.Pid, s.Label)
 	}
-	if err := unix.PidfdSendSignal(pidfd, unix.SIGKILL, nil, 0); err != nil {
+	if err := sendManagedSignalFn(pidfd, unix.SIGKILL, nil, 0); err != nil {
 		if errors.Is(err, unix.ESRCH) {
 			if exited, waitErr := waitForPIDFDExit(pidfd, time.Millisecond); waitErr == nil && exited {
 				return false, nil
@@ -101,7 +111,7 @@ func forceKillWithPIDFD(s Service, info DaemonInfo, pidfd int) (bool, error) {
 		}
 		return false, fmt.Errorf("failed to force-terminate %s PID %d: %w", s.Label, info.Pid, err)
 	}
-	exited, err := waitForPIDFDExit(pidfd, 5*time.Second)
+	exited, err := waitManagedExitFn(pidfd, 5*time.Second)
 	if err != nil {
 		return false, fmt.Errorf("cannot confirm %s PID %d exit after force termination: %w", s.Label, info.Pid, err)
 	}
