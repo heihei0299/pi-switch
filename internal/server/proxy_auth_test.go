@@ -25,11 +25,10 @@ func postInference(r http.Handler, path, body string, headers map[string]string)
 	return w
 }
 
-// B1 — BY DESIGN, not a vulnerability: a loopback proxy serves without
-// credentials. The guard in NewProxyRouterWithAuth is installed from the bind
-// address, not from whether a password exists, so `GET /v1/models` answering 200
-// with no Authorization header on 127.0.0.1 is the intended posture. The same
-// rule is stated for users in README ("Loopback proxy: no credentials").
+// B1 — BY DESIGN: a loopback proxy with no password configured serves without
+// credentials. NewProxyRouterWithAuth installs the guard when a password exists
+// or the bind leaves loopback, so `GET /v1/models` answering 200 with no
+// Authorization header on an unconfigured 127.0.0.1 is the intended posture.
 //
 // Asserted on a route that answers without an upstream call, so the result
 // cannot be confused with an upstream rejection (an upstream 401 is text/plain;
@@ -48,22 +47,31 @@ func TestProxyAuth_LoopbackServesWithoutCredentialsByDesign(t *testing.T) {
 	}
 }
 
-// B1a — BY DESIGN: configuring a password does not by itself turn the guard on.
-// Only a non-loopback bind does (B2/B3). A loopback listener therefore keeps
-// serving /v1/* without Basic even when the shared password is set; treating
-// that 200 as a bug would invert the documented rule.
-func TestProxyAuth_LoopbackPasswordDoesNotEnableTheGuard(t *testing.T) {
+// B1a: a configured password guards the loopback listener too. Setting one is
+// the operator asking for credentials, and every local account can reach
+// 127.0.0.1, so the guard used to be skipped exactly where the password was
+// meant to apply. Without a password the loopback listener keeps serving (B1).
+func TestProxyAuth_LoopbackPasswordEnablesTheGuard(t *testing.T) {
 	cfgPath := isolateConfig(t)
 	writeConfigFile(t, cfgPath, "127.0.0.1")
 	r := NewProxyRouterWithAuth(MgmtAuthOptions{BindHost: "127.0.0.1", Password: testPassword})
 
-	w := getAPI(r, "/v1/models", nil)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("GET /v1/models on loopback with a password configured = %d, want 200 (%s)", w.Code, w.Body.String())
+	anonymous := getAPI(r, "/v1/models", nil)
+	if anonymous.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /v1/models on loopback with a password and no credentials = %d, want 401 (%s)", anonymous.Code, anonymous.Body.String())
 	}
-	if got := w.Header().Get("WWW-Authenticate"); got != "" {
-		t.Fatalf("loopback with a password configured answered a challenge %q; the guard must stay off on loopback", got)
+	if got := anonymous.Header().Get("WWW-Authenticate"); got == "" {
+		t.Fatal("the loopback 401 has no WWW-Authenticate challenge")
+	}
+
+	wrong := getAPI(r, "/v1/models", map[string]string{"Authorization": basicAuthHeader("admin", "wrong")})
+	if wrong.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong credential on loopback = %d, want 401", wrong.Code)
+	}
+
+	served := getAPI(r, "/v1/models", map[string]string{"Authorization": basicAuthHeader("admin", testPassword)})
+	if served.Code != http.StatusOK {
+		t.Fatalf("correct credential on loopback = %d, want 200 (%s)", served.Code, served.Body.String())
 	}
 }
 
@@ -167,19 +175,31 @@ func TestProxyAuth_UsesTheSharedCredential(t *testing.T) {
 	}
 }
 
-// B4: health probes stay reachable on an exposed proxy so a misconfigured
-// listener remains diagnosable.
+// B4: health probes stay reachable whatever the guard does, so a listener that
+// demands credentials — exposed, or loopback with a password — remains
+// diagnosable without them.
 func TestProxyAuth_HealthProbeStaysReachable(t *testing.T) {
-	isolateConfig(t)
-	r := NewProxyRouterWithAuth(MgmtAuthOptions{BindHost: "0.0.0.0", Password: testPassword})
-
-	for _, path := range []string{"/healthz", "/health"} {
-		req := httptest.NewRequest(http.MethodGet, path, nil)
-		w := httptest.NewRecorder()
-		r.ServeHTTP(w, req)
-		if w.Code != http.StatusOK {
-			t.Fatalf("GET %s = %d, want 200 without credentials", path, w.Code)
-		}
+	cfgPath := isolateConfig(t)
+	writeConfigFile(t, cfgPath, "127.0.0.1")
+	for _, tc := range []struct {
+		name string
+		opts MgmtAuthOptions
+	}{
+		{"exposed with password", MgmtAuthOptions{BindHost: "0.0.0.0", Password: testPassword}},
+		{"loopback with password", MgmtAuthOptions{BindHost: "127.0.0.1", Password: testPassword}},
+		{"loopback without password", MgmtAuthOptions{BindHost: "127.0.0.1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := NewProxyRouterWithAuth(tc.opts)
+			for _, path := range []string{"/healthz", "/health"} {
+				req := httptest.NewRequest(http.MethodGet, path, nil)
+				w := httptest.NewRecorder()
+				r.ServeHTTP(w, req)
+				if w.Code != http.StatusOK {
+					t.Fatalf("GET %s = %d, want 200 without credentials", path, w.Code)
+				}
+			}
+		})
 	}
 }
 

@@ -80,12 +80,14 @@ func NewProxyRouter() *gin.Engine {
 }
 
 // NewProxyRouterWithAuth builds the proxy router for a specific bind address.
-// A non-loopback bind installs the same Basic guard the management API uses,
-// scoped to the inference routes; health probes stay open.
+// A configured password installs the same Basic guard the management API uses,
+// scoped to the inference routes; health probes stay open. Without a password a
+// loopback proxy stays open, while a non-loopback bind still installs the guard
+// so an exposed listener can never serve unauthenticated.
 func NewProxyRouterWithAuth(opts MgmtAuthOptions) *gin.Engine {
 	r := gin.New()
 	r.Use(gin.CustomRecovery(inferenceRecovery))
-	if !IsLoopback(opts.BindHost) {
+	if authGuardRequired(opts) {
 		// Inference surface: system-contract 2.8 keeps the OpenAI error object even
 		// for the shared 401, because these responses go to OpenAI-compatible clients.
 		r.Use(basicAuthMiddleware(opts.Password, inferenceUnauthorized, "/v1"))
@@ -123,12 +125,15 @@ func NewMgmtAPIRouterWithAuth(opts MgmtAuthOptions) *gin.Engine {
 func newMgmtRouter(opts MgmtAuthOptions) *gin.Engine {
 	r := gin.New()
 	r.Use(gin.CustomRecovery(managementRecovery))
-	// Any non-loopback bind installs the guard, including an unspecified bind
-	// host. With no password the middleware rejects everything, because an
-	// exposed listener that cannot authenticate must not serve openly at all.
-	// Startup validation normally refuses this state before binding; installing
-	// the guard anyway means reaching it cannot silently fail open.
-	if !IsLoopback(opts.BindHost) {
+	// A configured password installs the guard on every bind, loopback included:
+	// an operator who set one asked for credentials, and any local account can
+	// reach 127.0.0.1. Without a password a non-loopback bind still installs the
+	// guard, including an unspecified bind host; the middleware then rejects
+	// everything, because an exposed listener that cannot authenticate must not
+	// serve openly at all. Startup validation normally refuses this state before
+	// binding; installing the guard anyway means reaching it cannot silently fail
+	// open.
+	if authGuardRequired(opts) {
 		// Management surface: system-contract 2.8 answers a bare string message.
 		r.Use(basicAuthMiddleware(opts.Password, managementUnauthorized, "/api"))
 	}
@@ -207,6 +212,15 @@ func newMgmtRouter(opts MgmtAuthOptions) *gin.Engine {
 }
 
 // --- auth ---
+// authGuardRequired decides whether a router installs the Basic guard. The rule
+// is the same for the management and inference faces: a configured password
+// always guards (loopback included), and a bind beyond loopback guards even
+// without one, where an empty password rejects every request instead of serving
+// openly. Only a password-less loopback listener stays open.
+func authGuardRequired(opts MgmtAuthOptions) bool {
+	return !IsLoopback(opts.BindHost) || strings.TrimSpace(opts.Password) != ""
+}
+
 // isLoopback reports whether host names only the local machine.
 //
 // An unspecified (empty) host is NOT loopback: gin's Run and net.Listen read

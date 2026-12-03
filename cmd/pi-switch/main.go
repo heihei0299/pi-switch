@@ -113,7 +113,7 @@ func main() {
 		fmt.Println(version)
 		os.Exit(0)
 	case "proxy":
-		handleProxy(args[1:])
+		os.Exit(handleProxy(args[1:]))
 	case "webui":
 		handleWebUI(args[1:])
 	case "tui":
@@ -150,15 +150,25 @@ func main() {
 	}
 }
 
+// parseHostPort reads the bind flags for `proxy start` / `webui start`.
+//
+// Anything it does not recognise is an error: the loop used to drop unknown
+// arguments without a word, so `proxy start --fro` (or a misspelled value flag)
+// silently started the default listener, and `proxy start --help` started a
+// foreground proxy instead of printing usage.
 func parseHostPort(args []string, defHost string, defPort int) (string, int, bool, error) {
 	host := defHost
 	port := defPort
 	daemonFlag := false
 	for i := 0; i < len(args); i++ {
-		if args[i] == "--host" && i+1 < len(args) {
+		switch args[i] {
+		case "--host":
+			if i+1 >= len(args) {
+				return "", 0, false, fmt.Errorf("--host requires a value")
+			}
 			host = args[i+1]
 			i++
-		} else if args[i] == "--port" {
+		case "--port":
 			if i+1 >= len(args) {
 				return "", 0, false, fmt.Errorf("--port requires a value")
 			}
@@ -171,11 +181,60 @@ func parseHostPort(args []string, defHost string, defPort int) (string, int, boo
 			}
 			port = p
 			i++
-		} else if args[i] == "--daemon" {
+		case "--daemon":
 			daemonFlag = true
+		case "--generate-password":
+			// Read from os.Args by mustResolveBindAuth, so nothing to do here.
+		default:
+			return "", 0, false, fmt.Errorf("unknown argument %q", args[i])
 		}
 	}
 	return host, port, daemonFlag, domainconfig.ValidatePort(port)
+}
+
+// proxyBindDefaults resolves the bind address `proxy start` uses when neither
+// --host nor --port is passed: settings.proxy from the config at
+// PI_SWITCH_CONFIG, with 127.0.0.1:43112 for a zero field or an unreadable file.
+// The proxy used to hardcode that address, so a configured port was ignored
+// until the same port was passed again on the command line.
+func proxyBindDefaults() (string, int) {
+	const (
+		fallbackHost = "127.0.0.1"
+		fallbackPort = 43112
+	)
+	cfgPath := config.ResolvePath()
+	cfg, _, err := bootstrap.LoadConfig(cfgPath)
+	if err != nil {
+		// The bind address must not depend on the config being healthy; say why
+		// the fallback was used instead of reading a port that may have moved.
+		fmt.Fprintf(os.Stderr, "proxy: config %s unreadable (%v); using %s:%d\n", cfgPath, err, fallbackHost, fallbackPort)
+		return fallbackHost, fallbackPort
+	}
+	host := strings.TrimSpace(cfg.Settings.Proxy.Host)
+	if host == "" {
+		host = fallbackHost
+	}
+	port := cfg.Settings.Proxy.Port
+	if port == 0 {
+		port = fallbackPort
+	}
+	return host, port
+}
+
+// resolveProxyBind is the bind decision `proxy start` makes: configured
+// defaults, overridden by whichever flags are present.
+func resolveProxyBind(args []string) (string, int, bool, error) {
+	defHost, defPort := proxyBindDefaults()
+	return parseHostPort(args, defHost, defPort)
+}
+
+func wantsHelp(args []string) bool {
+	for _, a := range args {
+		if a == "-h" || a == "--help" {
+			return true
+		}
+	}
+	return false
 }
 
 func hasGeneratePasswordFlag(args []string) bool {
@@ -244,9 +303,28 @@ func startWebUIMode(host string, port int, isDaemon bool) {
 	startWebUI(host, port)
 }
 
-func handleProxy(args []string) {
+func printProxyUsage() {
+	fmt.Print(`Usage: pi-switch proxy [start|stop|status] [--host HOST] [--port PORT] [--daemon] [--generate-password]
+
+start    Run the proxy in the foreground; --daemon starts the managed background
+         process instead. Without --host/--port it binds settings.proxy.host and
+         settings.proxy.port from the config, falling back to 127.0.0.1:43112.
+stop     Stop the managed background process.
+status   Report whether the managed background process is running.
+`)
+}
+
+// handleProxy returns its exit code so the help and argument-error paths are
+// testable in process; starting the server itself still blocks or exits.
+func handleProxy(args []string) int {
 	if len(args) == 0 {
 		args = []string{"start"}
+	}
+	// -h/--help wins over every position, including `start --help`, and must not
+	// read the config or open a listener.
+	if wantsHelp(args) {
+		printProxyUsage()
+		return 0
 	}
 	sub := args[0]
 	rest := []string{}
@@ -254,64 +332,59 @@ func handleProxy(args []string) {
 		rest = args[1:]
 	}
 	switch sub {
-	case "-h", "--help", "help":
-		fmt.Println("Usage: pi-switch proxy [start|stop|status] [--host HOST] [--port PORT] [--daemon] [--generate-password]")
-		os.Exit(0)
+	case "help":
+		printProxyUsage()
+		return 0
 	case "start":
-		host, port, isDaemon, err := parseHostPort(rest, "127.0.0.1", 43112)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		if isDaemon {
-			mustResolveBindAuth(host)
-			res, err := bootstrap.NewProxyControlService().Start(proxycontrol.Proxy, host, uint16(port))
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "%v\n", err)
-				os.Exit(1)
-			}
-			fmt.Println(res.Message)
-			// hint for multi-instance
-			if res.Running {
-				fmt.Println("hint: multi-instance check via `ss -tlnp | grep :" + strconv.Itoa(port) + "` if needed")
-			}
-			os.Exit(0)
-		}
-		startProxy(host, port)
+		return runProxyStart(rest)
 	case "stop":
-		if stopDaemon(proxycontrol.Proxy) != 0 {
-			os.Exit(1)
-		}
+		return stopDaemon(proxycontrol.Proxy)
 	case "status":
 		res, _ := bootstrap.NewProxyControlService().Status(proxycontrol.Proxy)
 		fmt.Println(res.Message)
 		if !res.Running {
-			os.Exit(1)
+			return 1
 		}
+		return 0
 	default:
 		// treat as start with flags directly: pi-switch proxy --daemon etc
-		host, port, isDaemon, err := parseHostPort(args, "127.0.0.1", 43112)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		if isDaemon {
-			mustResolveBindAuth(host)
-			res, err := bootstrap.NewProxyControlService().Start(proxycontrol.Proxy, host, uint16(port))
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "%v\n", err)
-				os.Exit(1)
-			}
-			fmt.Println(res.Message)
-			os.Exit(0)
-		}
-		startProxy(host, port)
+		return runProxyStart(args)
 	}
+}
+
+func runProxyStart(args []string) int {
+	host, port, isDaemon, err := resolveProxyBind(args)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if isDaemon {
+		mustResolveBindAuth(host)
+		res, err := bootstrap.NewProxyControlService().Start(proxycontrol.Proxy, host, uint16(port))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			return 1
+		}
+		fmt.Println(res.Message)
+		// hint for multi-instance
+		if res.Running {
+			fmt.Println("hint: multi-instance check via `ss -tlnp | grep :" + strconv.Itoa(port) + "` if needed")
+		}
+		return 0
+	}
+	startProxy(host, port)
+	return 0
 }
 
 func handleWebUI(args []string) {
 	if len(args) == 0 {
 		args = []string{"start"}
+	}
+	// The shared flag parser refuses unknown arguments, so help has to be read
+	// before it: `webui start --help` used to be dropped and start the server.
+	if wantsHelp(args) {
+		fmt.Println("Usage: pi-switch webui [start|stop|status] [--host HOST] [--port PORT] [--daemon] [--generate-password]")
+		os.Exit(0)
 	}
 	sub := args[0]
 	rest := []string{}

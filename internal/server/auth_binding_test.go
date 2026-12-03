@@ -88,6 +88,36 @@ func TestMgmtAuth_LoopbackWithoutPasswordServes(t *testing.T) {
 	}
 }
 
+// B1b: a configured password guards the loopback listener too. The guard used
+// to be installed only for a non-loopback bind, so /api/* on 127.0.0.1 answered
+// without credentials even when an operator had set a password.
+func TestMgmtAuth_LoopbackWithPasswordRequiresTheCredential(t *testing.T) {
+	cfgPath := isolateConfig(t)
+	writeConfigFile(t, cfgPath, "127.0.0.1")
+	r := NewMgmtRouterWithAuth(MgmtAuthOptions{BindHost: "127.0.0.1", Password: testPassword})
+
+	anonymous := getAPI(r, "/api/config", nil)
+	if anonymous.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /api/config on loopback with a password and no credentials = %d, want 401 (%s)", anonymous.Code, anonymous.Body.String())
+	}
+	var body struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(anonymous.Body.Bytes(), &body); err != nil || body.Error == "" {
+		t.Fatalf("loopback 401 envelope = %s, want {\"error\":\"...\"}", anonymous.Body.String())
+	}
+
+	denied := getAPI(r, "/api/config", map[string]string{"Authorization": basicAuthHeader("admin", "wrong")})
+	if denied.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong credential on loopback = %d, want 401", denied.Code)
+	}
+
+	served := getAPI(r, "/api/config", map[string]string{"Authorization": basicAuthHeader("admin", testPassword)})
+	if served.Code != http.StatusOK {
+		t.Fatalf("correct credential on loopback = %d, want 200 (%s)", served.Code, served.Body.String())
+	}
+}
+
 // B2: binding a non-loopback address with no password must not serve the
 // management API. The config file still says 127.0.0.1, as it does in
 // production because --host is never written back, so this fails against a
@@ -180,16 +210,29 @@ func TestIsLoopback_RecognizesSpellings(t *testing.T) {
 	}
 }
 
-// B5: health probes stay reachable so an exposed-but-misconfigured listener is
-// still diagnosable without credentials.
+// B5: health probes stay reachable whatever the guard does, so a listener that
+// demands credentials — exposed, or loopback with a password — is still
+// diagnosable without them.
 func TestMgmtAuth_HealthProbeStaysReachable(t *testing.T) {
-	isolateConfig(t)
-	r := NewMgmtRouterWithAuth(MgmtAuthOptions{BindHost: "0.0.0.0", Password: testPassword})
-
-	w := getAPI(r, "/healthz", nil)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("GET /healthz = %d, want 200 without credentials", w.Code)
+	cfgPath := isolateConfig(t)
+	writeConfigFile(t, cfgPath, "127.0.0.1")
+	for _, tc := range []struct {
+		name string
+		opts MgmtAuthOptions
+	}{
+		{"exposed with password", MgmtAuthOptions{BindHost: "0.0.0.0", Password: testPassword}},
+		{"loopback with password", MgmtAuthOptions{BindHost: "127.0.0.1", Password: testPassword}},
+		{"loopback without password", MgmtAuthOptions{BindHost: "127.0.0.1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := NewMgmtRouterWithAuth(tc.opts)
+			for _, path := range []string{"/healthz", "/health"} {
+				w := getAPI(r, path, nil)
+				if w.Code != http.StatusOK {
+					t.Fatalf("GET %s = %d, want 200 without credentials", path, w.Code)
+				}
+			}
+		})
 	}
 }
 
