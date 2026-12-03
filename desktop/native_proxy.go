@@ -130,6 +130,7 @@ func (p *nativeProxyController) runTask(shell *desktopShell, run func() (proxyco
 		return
 	}
 	p.busy = true
+	shell.refreshTrayMenu()
 	window.Invalidate()
 	go func() {
 		result, err := run()
@@ -150,6 +151,7 @@ func (p *nativeProxyController) runTask(shell *desktopShell, run func() (proxyco
 			p.busy = false
 			p.message = message
 			p.status = nativeProxyStatus{result: result, checked: true, failed: err != nil, checkedAt: checkedAt}
+			shell.refreshTrayMenu()
 			if shell.window != nil {
 				shell.window.Invalidate()
 			}

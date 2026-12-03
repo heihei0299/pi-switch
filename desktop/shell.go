@@ -3,16 +3,29 @@ package main
 import (
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/heihei0299/pi-switch/internal/bootstrap"
 	"github.com/heihei0299/pi-switch/internal/config"
 	domainconfig "github.com/heihei0299/pi-switch/internal/domain/config"
+)
+
+// Tray menu item IDs are stable so a saved item stays reachable through
+// Menu.ItemByID and a test can name it without a label.
+const (
+	trayItemStatus  = "tray-status"
+	trayItemShow    = "tray-show"
+	trayItemRefresh = "tray-refresh"
+	trayItemStart   = "tray-start"
+	trayItemStop    = "tray-stop"
+	trayItemQuit    = "tray-quit"
 )
 
 type desktopShell struct {
@@ -26,6 +39,15 @@ type desktopShell struct {
 	proxy          nativeProxyController
 	complexPreview *nativeComplexPreview
 	tasks          desktopTasks
+	// The tray menu's items, saved so refreshTrayMenu can state the Proxy's
+	// state in them. The status line and the actions are the same items the
+	// tray was created with.
+	trayStatus  *mygo.MenuItem
+	trayShow    *mygo.MenuItem
+	trayRefresh *mygo.MenuItem
+	trayStart   *mygo.MenuItem
+	trayStop    *mygo.MenuItem
+	trayQuit    *mygo.MenuItem
 	// taskRequested is nil in the app; tests set it to observe that a page asked
 	// for background work, which a headless tester never runs.
 	taskRequested func(name string)
@@ -104,30 +126,73 @@ func (a *desktopShell) applicationMenu() *mygo.Menu {
 	})
 }
 
+// trayMenuState is the Proxy as the tray states it: a status line and the one
+// action the state allows. Only a completed check may call the Proxy running
+// or stopped; an unchecked or failed check stays unknown, so unknown is never
+// shown as stopped. busy holds every action until the running task reports.
+func trayMenuState(status nativeProxyStatus, busy bool) (label string, start, stop, refresh bool) {
+	refresh = !busy
+	switch status.action() {
+	case proxyActionStop:
+		label = "Proxy: running"
+		if status.result.Host != nil && status.result.Port != nil {
+			label += " on " + net.JoinHostPort(*status.result.Host, strconv.Itoa(int(*status.result.Port)))
+		}
+		stop = !busy
+	case proxyActionStart:
+		label, start = "Proxy: stopped", !busy
+	default:
+		label = "Proxy: unknown"
+		if status.checked && status.failed {
+			label = "Proxy: unknown (check failed)"
+		}
+	}
+	return label, start, stop, refresh
+}
+
 func (a *desktopShell) trayMenu() *mygo.Menu {
+	label, start, stop, refresh := trayMenuState(a.proxy.status, a.proxy.busy)
+	status := &mygo.MenuItem{ID: trayItemStatus, Label: label, Disabled: true}
+	show := &mygo.MenuItem{ID: trayItemShow, Label: "Show pi-switch", Click: func(*mygo.MenuItem, *mygo.Window) { a.showWindow() }}
+	refreshItem := &mygo.MenuItem{ID: trayItemRefresh, Label: "Refresh Proxy Status", Disabled: !refresh, Click: func(*mygo.MenuItem, *mygo.Window) { a.proxy.refresh(a) }}
+	startItem := &mygo.MenuItem{ID: trayItemStart, Label: "Start Proxy", Disabled: !start, Click: func(*mygo.MenuItem, *mygo.Window) { a.proxy.start(a) }}
+	stopItem := &mygo.MenuItem{ID: trayItemStop, Label: "Stop Proxy", Disabled: !stop, Click: func(*mygo.MenuItem, *mygo.Window) { a.proxy.stop(a) }}
+	quit := &mygo.MenuItem{ID: trayItemQuit, Label: "Quit", Click: func(*mygo.MenuItem, *mygo.Window) { mygo.App.Quit() }}
+	a.trayStatus, a.trayShow, a.trayRefresh, a.trayStart, a.trayStop, a.trayQuit = status, show, refreshItem, startItem, stopItem, quit
 	return mygo.NewMenu([]*mygo.MenuItem{
-		{Label: "Show pi-switch", Click: func(*mygo.MenuItem, *mygo.Window) { a.showWindow() }},
-		{Label: "Refresh Proxy Status", Click: func(*mygo.MenuItem, *mygo.Window) { a.proxy.refresh(a) }},
-		{Label: "Start Proxy", Click: func(*mygo.MenuItem, *mygo.Window) { a.proxy.start(a) }},
-		{Label: "Stop Proxy", Click: func(*mygo.MenuItem, *mygo.Window) { a.proxy.stop(a) }},
+		status,
 		mygo.Separator(),
-		{Label: "Quit", Click: func(*mygo.MenuItem, *mygo.Window) { mygo.App.Quit() }},
+		show,
+		refreshItem,
+		startItem,
+		stopItem,
+		mygo.Separator(),
+		quit,
 	})
 }
 
+// refreshTrayMenu states the Proxy's state in the tray: its status line, the
+// actions it allows and the tooltip. mygo's Set methods reach the menu item
+// the backend shows (on Linux the GTK menu AppIndicator exports over
+// DBusMenu), so the saved items are updated in place, not rebuilt: a click
+// that starts a task must not destroy the menu it is being dispatched from.
+// It is main-thread work, like the menu callbacks and Window.Update that call
+// it.
+func (a *desktopShell) refreshTrayMenu() {
+	if a.tray == nil || a.trayStatus == nil {
+		return
+	}
+	label, start, stop, refresh := trayMenuState(a.proxy.status, a.proxy.busy)
+	a.trayStatus.SetLabel(label)
+	a.trayStart.SetEnabled(start)
+	a.trayStop.SetEnabled(stop)
+	a.trayRefresh.SetEnabled(refresh)
+	a.tray.SetToolTip("pi-switch — " + label)
+}
+
 func (a *desktopShell) createTray() {
-	resources, err := mygo.App.Path(mygo.PathResources)
-	if err != nil {
-		a.setTrayError(err)
-		return
-	}
-	icon, err := os.ReadFile(filepath.Join(resources, "icon.png"))
-	if err != nil {
-		a.setTrayError(err)
-		return
-	}
 	tray, err := mygo.NewTray(mygo.TrayOptions{
-		Icon:    icon,
+		Icon:    trayIconPNG,
 		ToolTip: "pi-switch",
 		Menu:    a.trayMenu(),
 	})
@@ -136,10 +201,11 @@ func (a *desktopShell) createTray() {
 		return
 	}
 	a.tray = tray
+	a.refreshTrayMenu()
 }
 
 func (a *desktopShell) setTrayError(err error) {
-	a.trayMessage = "System tray unavailable; use File > Show pi-switch (Alt+F10 on Linux). " + err.Error()
+	a.trayMessage = "System tray unavailable; F10 or Alt opens the File menu while the window is open. Closing the window quits. " + err.Error()
 	log.Printf("desktop tray unavailable: %v", err)
 }
 
