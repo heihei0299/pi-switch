@@ -38,6 +38,8 @@ func ListConfigBackups(path string) ([]ConfigBackup, error) {
 
 func ConfigFileRevision(path string) (string, error) { return fileconfig.ConfigFileRevision(path) }
 
+// RestoreConfigBackup puts the backup's own bytes back, so revision is stable
+// across a backup/restore round trip and the stored format is never rewritten.
 func RestoreConfigBackup(path, name, expected string) error {
 	data, err := fileconfig.ReadConfigBackup(path, name)
 	switch {
@@ -50,25 +52,27 @@ func RestoreConfigBackup(path, name, expected string) error {
 	case err != nil:
 		return err
 	}
-	restored, err := config.ParseConfig(data)
-	if err != nil {
-		return &ManagementValidationError{Message: "backup is not a readable configuration"}
-	}
-	if err := ValidateWritableConfig(restored); err != nil {
-		return &ManagementValidationError{Message: "Backup failed protocol/capability validation; nothing was restored."}
-	}
-	return fileconfig.New(path, config.DefaultConfig).Replace(context.Background(), func(current []byte) (config.PiSwitchConfig, error) {
-		if fileconfig.ConfigRevision(current) != expected {
-			return config.PiSwitchConfig{}, ErrManagementConflict
+	validate := func(raw []byte) error {
+		restored, err := config.ParseConfig(raw)
+		if err != nil {
+			return &ManagementValidationError{Message: "backup is not a readable configuration"}
 		}
-		if _, err := fileconfig.CreateConfigBackup(path); err != nil {
-			if errors.Is(err, fileconfig.ErrBackupDirectory) {
-				return config.PiSwitchConfig{}, &ManagementValidationError{Message: err.Error()}
-			}
-			return config.PiSwitchConfig{}, err
+		if err := ValidateWritableConfig(restored); err != nil {
+			return &ManagementValidationError{Message: "Backup failed protocol/capability validation; nothing was restored."}
 		}
-		return restored, nil
-	})
+		return nil
+	}
+	if err := validate(data); err != nil {
+		return err
+	}
+	err = fileconfig.New(path, config.DefaultConfig).Restore(data, expected, validate)
+	switch {
+	case errors.Is(err, fileconfig.ErrConfigRevisionConflict):
+		return ErrManagementConflict
+	case errors.Is(err, fileconfig.ErrBackupDirectory):
+		return &ManagementValidationError{Message: err.Error()}
+	}
+	return err
 }
 
 func ReplaceConfig(path string, cfg config.PiSwitchConfig) error {

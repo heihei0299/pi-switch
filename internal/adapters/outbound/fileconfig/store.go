@@ -16,6 +16,10 @@ import (
 
 var ErrConfigWriteLockBusy = errors.New("config write lock busy")
 
+// ErrConfigRevisionConflict reports that the file changed since the revision the
+// caller compared against; restore never overwrites a newer configuration.
+var ErrConfigRevisionConflict = errors.New("config changed since it was read")
+
 const configWriteLockWait = 5 * time.Second
 
 type Store struct {
@@ -73,6 +77,57 @@ func (s *Store) Replace(ctx context.Context, prepare func([]byte) (domainconfig.
 		}
 		return saveAtPathUnlocked(replacement, s.path)
 	})
+}
+
+// Restore writes data as the config file verbatim. A backup is the exact byte
+// sequence it captured, so restoring it must not re-serialize: the revision of
+// the restored file is the revision of the backup it came from.
+func (s *Store) Restore(data []byte, expected string, validate func([]byte) error) error {
+	if validate == nil {
+		return errors.New("restored config validator is nil")
+	}
+	return withWriteLock(context.Background(), s.path, func() error {
+		return restoreAtPathUnlocked(s.path, data, expected, validate)
+	})
+}
+
+func restoreAtPathUnlocked(path string, data []byte, expected string, validate func([]byte) error) error {
+	current, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if ConfigRevision(current) != expected {
+		return ErrConfigRevisionConflict
+	}
+	if err := validate(data); err != nil {
+		return err
+	}
+	if _, err := CreateConfigBackup(path); err != nil {
+		return err
+	}
+	if err := writeFileAtomic(path, data); err != nil {
+		return err
+	}
+	written, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	// Parse the bytes that actually landed, not just the ones handed in, so a
+	// short or intercepted write never becomes the live config.
+	if err := validate(written); err != nil {
+		if rollbackErr := restoreBytesAtPath(path, current); rollbackErr != nil {
+			return fmt.Errorf("validate restored config %s: %w (rollback: %v)", path, err, rollbackErr)
+		}
+		return fmt.Errorf("validate restored config %s: %w", path, err)
+	}
+	return nil
+}
+
+func restoreBytesAtPath(path string, data []byte) error {
+	if data == nil {
+		return os.Remove(path)
+	}
+	return writeFileAtomic(path, data)
 }
 
 // Update implements the provider storage port with the same config transaction.
