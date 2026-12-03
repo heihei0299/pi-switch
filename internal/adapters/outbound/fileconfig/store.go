@@ -22,6 +22,20 @@ var ErrConfigRevisionConflict = errors.New("config changed since it was read")
 
 const configWriteLockWait = 5 * time.Second
 
+// configReadFile is the filesystem boundary for config bytes. Restore depends on
+// reading back what it wrote, and that read can fail after the write landed, so
+// tests replace this reader through SwapConfigReadFileForTest. Production never
+// assigns it.
+var configReadFile = os.ReadFile
+
+// SwapConfigReadFileForTest installs fn as the config reader and returns a
+// function that restores the previous reader.
+func SwapConfigReadFileForTest(fn func(string) ([]byte, error)) (restore func()) {
+	previous := configReadFile
+	configReadFile = fn
+	return func() { configReadFile = previous }
+}
+
 type Store struct {
 	path     string
 	defaults func() domainconfig.PiSwitchConfig
@@ -92,7 +106,7 @@ func (s *Store) Restore(data []byte, expected string, validate func([]byte) erro
 }
 
 func restoreAtPathUnlocked(path string, data []byte, expected string, validate func([]byte) error) error {
-	current, err := os.ReadFile(path)
+	current, err := configReadFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -108,9 +122,14 @@ func restoreAtPathUnlocked(path string, data []byte, expected string, validate f
 	if err := writeFileAtomic(path, data); err != nil {
 		return err
 	}
-	written, err := os.ReadFile(path)
+	written, err := configReadFile(path)
 	if err != nil {
-		return err
+		// The write landed but nothing can confirm what it left behind, so the
+		// pre-restore bytes go back rather than staying replaced.
+		if rollbackErr := restoreBytesAtPath(path, current); rollbackErr != nil {
+			return fmt.Errorf("read restored config %s: %w (rollback: %v)", path, err, rollbackErr)
+		}
+		return fmt.Errorf("read restored config %s: %w", path, err)
 	}
 	// Parse the bytes that actually landed, not just the ones handed in, so a
 	// short or intercepted write never becomes the live config.
