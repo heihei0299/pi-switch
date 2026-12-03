@@ -476,15 +476,27 @@ func Start(s Service, host string, port uint16) (DaemonResult, error) {
 
 	if info := readPidFile(s); info != nil {
 		alive := isAlive(info.Pid)
-		if alive && managedProcess(*info) && managedHealth(*info, 2) {
-			if runtime.GOOS != "linux" {
+		managed := alive && managedProcess(*info)
+		healthy := managed && managedHealth(*info, 2)
+		if healthy {
+			if runtime.GOOS != "linux" || listenerOwnedBy(*info) {
 				msg := fmt.Sprintf("%s daemon already running (PID %d) on http://%s:%d", s.Label, info.Pid, info.Host, info.Port)
 				return DaemonResult{Running: true, Pid: &info.Pid, Host: &info.Host, Port: &info.Port, StartedAt: &info.StartedAt, Message: msg}, nil
 			}
-			if owner, known := listeningPID(info.Port); known && owner == info.Pid {
-				msg := fmt.Sprintf("%s daemon already running (PID %d) on http://%s:%d", s.Label, info.Pid, info.Host, info.Port)
-				return DaemonResult{Running: true, Pid: &info.Pid, Host: &info.Host, Port: &info.Port, StartedAt: &info.StartedAt, Message: msg}, nil
+			if owner, known := listeningPID(info.Port); known {
+				return DaemonResult{}, fmt.Errorf("%w: unmanaged listener owns %s:%d (PID %d); %s daemon (PID %d) is alive but is not serving it; stop that daemon before starting another instance", ErrPortInUse, info.Host, info.Port, owner, s.Label, info.Pid)
 			}
+			return DaemonResult{}, fmt.Errorf("%w: listener on %s:%d has an unverified owner; %s daemon (PID %d) is alive but is not serving it; stop that daemon before starting another instance", ErrPortInUse, info.Host, info.Port, s.Label, info.Pid)
+		}
+		if managed {
+			// A live, verified daemon that will not answer is not stale state.
+			// Deleting its pid file is how the process became untracked while
+			// still holding the port; keep the handle and let the operator stop it.
+			message := fmt.Sprintf("existing %s daemon (PID %d) is alive but %s:%d is not responding; stop it before starting another instance (state kept)", s.Label, info.Pid, info.Host, info.Port)
+			if note, ok := unmanagedListenerNote(*info); ok {
+				message = fmt.Sprintf("existing %s daemon (PID %d) is alive but %s; stop it before starting another instance (state kept)", s.Label, info.Pid, note)
+			}
+			return DaemonResult{}, errors.New(message)
 		}
 		removePidFile(s)
 		if alive && s.Subcommand == "proxy" && (info.Executable == "" || info.StartToken == "") {
@@ -600,6 +612,12 @@ func Start(s Service, host string, port uint16) (DaemonResult, error) {
 	return DaemonResult{Running: true, Pid: &pid, Host: &host, Port: &port, StartedAt: &now, Message: msg}, nil
 }
 
+// stopGracePeriod is how long Stop lets a verified managed process handle SIGTERM
+// before escalating to SIGKILL. A SIGSTOPped process keeps SIGTERM pending and
+// never exits on its own, so the escalation is what actually stops it; only a
+// confirmed exit is ever reported as a stop.
+var stopGracePeriod = 2 * time.Second
+
 func Stop(s Service) (DaemonResult, error) {
 	lock, err := acquireLock(s)
 	if err != nil {
@@ -612,11 +630,15 @@ func Stop(s Service) (DaemonResult, error) {
 		return DaemonResult{Running: false, Message: fmt.Sprintf("No %s daemon PID file found", s.Label)}, nil
 	}
 	if !isAlive(info.Pid) {
-		removePidFile(s)
-		return DaemonResult{Running: false, Pid: &info.Pid, Message: fmt.Sprintf("PID %d is not alive (cleaned up stale PID)", info.Pid)}, nil
+		removePidFileIfPID(s, info.Pid)
+		message := fmt.Sprintf("PID %d is not alive (cleaned up stale PID)", info.Pid)
+		if note, ok := unmanagedListenerNote(*info); ok {
+			message += "; " + note
+		}
+		return DaemonResult{Running: false, Pid: &info.Pid, Message: message}, nil
 	}
 	if !managedProcess(*info) {
-		removePidFile(s)
+		removePidFileIfPID(s, info.Pid)
 		return DaemonResult{Running: false, Pid: &info.Pid, Message: fmt.Sprintf("PID %d identity does not match managed %s daemon; refusing to stop it and cleaned up state", info.Pid, s.Label)}, nil
 	}
 	sent, err := signalManagedProcess(s, *info)
@@ -627,21 +649,28 @@ func Stop(s Service) (DaemonResult, error) {
 		removePidFileIfPID(s, info.Pid)
 		return DaemonResult{Running: false, Pid: &info.Pid, Message: fmt.Sprintf("PID %d exited or changed identity; refusing to stop it and cleaned up state", info.Pid)}, nil
 	}
-	for i := 0; i < 20; i++ {
-		time.Sleep(100 * time.Millisecond)
-		if !isAlive(info.Pid) {
-			removePidFile(s)
-			return DaemonResult{Running: false, Pid: &info.Pid, Message: fmt.Sprintf("%s daemon (PID %d) stopped", s.Label, info.Pid)}, nil
-		}
-	}
-	forced, err := forceKillManagedProcess(s, *info)
+	waited, err := waitForManagedExit(s, *info, stopGracePeriod)
 	if err != nil {
 		return DaemonResult{}, err
 	}
-	removePidFile(s)
+	if waited == stopWaitIdentityChanged {
+		removePidFileIfPID(s, info.Pid)
+		return DaemonResult{Running: false, Pid: &info.Pid, Message: fmt.Sprintf("PID %d is no longer the managed %s daemon; it was left untouched and state was cleaned up", info.Pid, s.Label)}, nil
+	}
+	forced := false
+	if waited == stopWaitTimeout {
+		forced, err = forceKillManagedProcess(s, *info)
+		if err != nil {
+			return DaemonResult{}, err
+		}
+	}
+	removePidFileIfPID(s, info.Pid)
 	message := fmt.Sprintf("%s daemon (PID %d) stopped", s.Label, info.Pid)
 	if forced {
 		message = fmt.Sprintf("%s daemon (PID %d) force killed", s.Label, info.Pid)
+	}
+	if note, ok := unmanagedListenerNote(*info); ok {
+		message += "; " + note
 	}
 	return DaemonResult{Running: false, Pid: &info.Pid, Message: message}, nil
 }
@@ -650,37 +679,69 @@ func forceKillManagedProcess(s Service, info DaemonInfo) (bool, error) {
 	return forceKillProcess(s, info)
 }
 
+// unmanagedListenerNote names a listener on info's port that is not the managed
+// PID. It separates "our daemon is wedged" from "somebody else took the port":
+// both leave the port silent for us, but only the first one is our process.
+func unmanagedListenerNote(info DaemonInfo) (string, bool) {
+	if runtime.GOOS != "linux" {
+		return "", false
+	}
+	owner, known := listeningPID(info.Port)
+	if !known || owner == info.Pid {
+		return "", false
+	}
+	return fmt.Sprintf("port %s:%d is held by unmanaged PID %d", info.Host, info.Port, owner), true
+}
+
+func listenerOwnedBy(info DaemonInfo) bool {
+	owner, known := listeningPID(info.Port)
+	return known && owner == info.Pid
+}
+
 func Status(s Service) (DaemonResult, error) {
 	info := readPidFile(s)
 	if info == nil {
 		return DaemonResult{Running: false, Message: fmt.Sprintf("%s daemon is not running (no PID file)", s.Label)}, nil
 	}
-	if isAlive(info.Pid) {
-		if !managedProcess(*info) {
-			removePidFile(s)
-			return DaemonResult{Running: false, Pid: &info.Pid, Message: fmt.Sprintf("%s daemon PID %d identity mismatch; unmanaged listener state cleaned up", s.Label, info.Pid)}, nil
+	if !isAlive(info.Pid) {
+		removePidFileIfPID(s, info.Pid)
+		message := fmt.Sprintf("PID %d is not alive (cleaned up stale PID)", info.Pid)
+		if note, ok := unmanagedListenerNote(*info); ok {
+			message += "; " + note
 		}
-		if !managedHealth(*info, 2) {
-			removePidFile(s)
-			return DaemonResult{Running: false, Pid: &info.Pid, Message: fmt.Sprintf("%s daemon process exists (PID %d) but port %s:%d is not responding. Cleaned up stale PID.", s.Label, info.Pid, info.Host, info.Port)}, nil
-		}
-		if runtime.GOOS == "linux" && info.Executable != "" {
-			if owner, known := listeningPID(info.Port); known && owner != info.Pid {
-				removePidFile(s)
-				return DaemonResult{Running: false, Pid: &info.Pid, Message: fmt.Sprintf("%s daemon health endpoint is served by unmanaged listener PID %d; cleaned up state", s.Label, owner)}, nil
-			}
-		}
-		msg := fmt.Sprintf("%s daemon is running (PID %d) on http://%s:%d", s.Label, info.Pid, info.Host, info.Port)
-		if runtime.GOOS == "linux" {
-			if out, err := exec.Command("ss", "-tlnp").Output(); err == nil {
-				count := strings.Count(string(out), fmt.Sprintf(":%d", info.Port))
-				if count > 1 {
-					msg += fmt.Sprintf(" (note: %d listeners on :%d — use ss -tlnp to locate)", count, info.Port)
-				}
-			}
-		}
-		return DaemonResult{Running: true, Pid: &info.Pid, Host: &info.Host, Port: &info.Port, StartedAt: &info.StartedAt, Message: msg}, nil
+		return DaemonResult{Running: false, Pid: &info.Pid, Message: message}, nil
 	}
-	removePidFile(s)
-	return DaemonResult{Running: false, Pid: &info.Pid, Message: fmt.Sprintf("PID %d is not alive (cleaned up stale PID)", info.Pid)}, nil
+	if !managedProcess(*info) {
+		removePidFileIfPID(s, info.Pid)
+		return DaemonResult{Running: false, Pid: &info.Pid, Message: fmt.Sprintf("%s daemon PID %d identity mismatch; unmanaged listener state cleaned up", s.Label, info.Pid)}, nil
+	}
+	running := DaemonResult{Running: true, Pid: &info.Pid, Host: &info.Host, Port: &info.Port, StartedAt: &info.StartedAt}
+	if !managedHealth(*info, 2) {
+		// The process is alive and verified as ours. A silent port is not stale
+		// state: the process may be SIGSTOPped, wedged, or have rebound
+		// elsewhere. Deleting the pid file here is exactly how it became
+		// untracked while still holding the port, so the state stays.
+		running.Message = fmt.Sprintf("%s daemon process exists (PID %d) but port %s:%d is not responding; it is still running and its state is kept. Use Stop to terminate it.", s.Label, info.Pid, info.Host, info.Port)
+		if note, ok := unmanagedListenerNote(*info); ok {
+			running.Message += " " + note + "."
+		}
+		return running, nil
+	}
+	if note, ok := unmanagedListenerNote(*info); ok {
+		// Our process is alive but is not the one answering; neither process is
+		// touched, and the pid file stays so Stop can still target ours.
+		running.Message = fmt.Sprintf("%s daemon PID %d is alive but its health endpoint is answered by another process (%s); leaving both processes untouched", s.Label, info.Pid, note)
+		return running, nil
+	}
+	msg := fmt.Sprintf("%s daemon is running (PID %d) on http://%s:%d", s.Label, info.Pid, info.Host, info.Port)
+	if runtime.GOOS == "linux" {
+		if out, err := exec.Command("ss", "-tlnp").Output(); err == nil {
+			count := strings.Count(string(out), fmt.Sprintf(":%d", info.Port))
+			if count > 1 {
+				msg += fmt.Sprintf(" (note: %d listeners on :%d — use ss -tlnp to locate)", count, info.Port)
+			}
+		}
+	}
+	running.Message = msg
+	return running, nil
 }

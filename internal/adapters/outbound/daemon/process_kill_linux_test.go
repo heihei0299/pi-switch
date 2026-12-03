@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -21,7 +22,7 @@ func TestStopSignalProcess(t *testing.T) {
 	ready := os.Getenv("PI_SWITCH_TEST_SIGNAL_READY")
 	log := os.Getenv("PI_SWITCH_TEST_SIGNAL_LOG")
 	signals := make(chan os.Signal, 1)
-	signal.Notify(signals, os.Interrupt)
+	signal.Notify(signals, syscall.SIGTERM)
 	defer signal.Stop(signals)
 	if err := os.WriteFile(ready, []byte("ready"), 0600); err != nil {
 		t.Fatal(err)
@@ -36,27 +37,27 @@ func TestStopSignalProcess(t *testing.T) {
 		if writeErr != nil {
 			t.Fatal(writeErr)
 		}
-		if os.Getenv("PI_SWITCH_TEST_IGNORE_INTERRUPT") != "1" {
+		if os.Getenv("PI_SWITCH_TEST_IGNORE_STOP") != "1" {
 			return
 		}
 	}
 }
 
-func startStopSignalProcess(t *testing.T, ignoreInterrupt bool) (uint32, <-chan struct{}, string) {
+func startStopSignalProcess(t *testing.T, ignoreStop bool) (uint32, <-chan struct{}, string) {
 	t.Helper()
 	dir := t.TempDir()
 	ready := filepath.Join(dir, "ready")
 	log := filepath.Join(dir, "signals")
 	cmd := exec.Command(os.Args[0], "-test.run=^TestStopSignalProcess$")
 	ignore := "0"
-	if ignoreInterrupt {
+	if ignoreStop {
 		ignore = "1"
 	}
 	cmd.Env = append(os.Environ(),
 		"PI_SWITCH_TEST_SIGNAL_PROCESS=1",
 		"PI_SWITCH_TEST_SIGNAL_READY="+ready,
 		"PI_SWITCH_TEST_SIGNAL_LOG="+log,
-		"PI_SWITCH_TEST_IGNORE_INTERRUPT="+ignore,
+		"PI_SWITCH_TEST_IGNORE_STOP="+ignore,
 	)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -113,7 +114,7 @@ func TestStopForceKillsWithOneGracefulSignal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := string(data), os.Interrupt.String()+"\n"; got != want {
+	if got, want := string(data), syscall.SIGTERM.String()+"\n"; got != want {
 		t.Fatalf("graceful signals = %q, want exactly %q", got, want)
 	}
 }

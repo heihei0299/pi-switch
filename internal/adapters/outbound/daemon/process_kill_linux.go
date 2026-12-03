@@ -27,7 +27,10 @@ func signalManagedProcess(s Service, info DaemonInfo) (bool, error) {
 	if !managedProcess(info) {
 		return false, nil
 	}
-	if err := unix.PidfdSendSignal(pidfd, unix.SIGINT, nil, 0); err != nil {
+	// SIGTERM is the graceful stop request. A SIGSTOPped process cannot act on
+	// it, so Stop escalates to SIGKILL after stopGracePeriod; the signal alone
+	// never counts as a stop.
+	if err := unix.PidfdSendSignal(pidfd, unix.SIGTERM, nil, 0); err != nil {
 		if errors.Is(err, unix.ESRCH) {
 			return false, nil
 		}
@@ -101,4 +104,45 @@ func forceKillWithPIDFD(s Service, info DaemonInfo, pidfd int) (bool, error) {
 		return false, fmt.Errorf("cannot confirm %s PID %d exited after force termination", s.Label, info.Pid)
 	}
 	return true, nil
+}
+
+// stopWait is how Stop's graceful phase ended.
+type stopWait int
+
+const (
+	stopWaitExited stopWait = iota
+	stopWaitTimeout
+	stopWaitIdentityChanged
+)
+
+// waitForManagedExit blocks until info.Pid exits or timeout expires. The pidfd
+// is bound to this specific process, so a recycled PID cannot satisfy the wait,
+// and the identity is re-checked after opening it: a PID that already belongs to
+// another process is never waited on as if it were the daemon.
+func waitForManagedExit(s Service, info DaemonInfo, timeout time.Duration) (stopWait, error) {
+	pidfd, err := unix.PidfdOpen(int(info.Pid), 0)
+	if errors.Is(err, unix.ESRCH) {
+		return stopWaitExited, nil
+	}
+	if errors.Is(err, unix.ENOSYS) {
+		return 0, fmt.Errorf("cannot confirm %s PID %d exit: pidfd_open is unsupported: %w", s.Label, info.Pid, err)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("cannot wait for %s PID %d: %w", s.Label, info.Pid, err)
+	}
+	defer unix.Close(pidfd)
+	if !managedProcess(info) {
+		return stopWaitIdentityChanged, nil
+	}
+	exited, err := waitForPIDFDExit(pidfd, timeout)
+	if err != nil {
+		return 0, fmt.Errorf("cannot confirm %s PID %d exit: %w", s.Label, info.Pid, err)
+	}
+	if exited {
+		return stopWaitExited, nil
+	}
+	if !managedProcess(info) {
+		return stopWaitIdentityChanged, nil
+	}
+	return stopWaitTimeout, nil
 }

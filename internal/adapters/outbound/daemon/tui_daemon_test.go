@@ -135,21 +135,23 @@ func TestTuiDaemon_S5_StatusCases(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "proxy.pid")); !os.IsNotExist(err) {
 		t.Fatalf("stale pid not removed")
 	}
-	// isAlive && !health -> rm stale (current pid but no listener on that port)
+	// isAlive && !health -> still running, state kept. A live PID with a silent
+	// port (SIGSTOPped, wedged, rebound) is not stale: deleting the pid file here
+	// is what left a frozen proxy untracked while it kept its port.
 	pid := uint32(os.Getpid())
 	identity := processIdentity(pid)
 	info2 := DaemonInfo{Pid: pid, Host: "127.0.0.1", Port: 59998, StartedAt: uint64(time.Now().UnixMilli()), Executable: identity.Executable, StartToken: identity.StartToken}
 	b, _ = json.Marshal(info2)
 	_ = os.WriteFile(filepath.Join(dir, "proxy.pid"), b, 0644)
 	res, _ = Status(Proxy)
-	if res.Running {
-		t.Fatalf("isAlive but !health should not running")
+	if !res.Running {
+		t.Fatalf("a live managed process must be reported as running while its port is silent, got %+v", res)
 	}
-	if !strings.Contains(res.Message, "not responding") || !strings.Contains(res.Message, "Cleaned up stale") {
-		t.Fatalf("isAlive !health message want cleaned up stale, got %q", res.Message)
+	if !strings.Contains(res.Message, "not responding") || strings.Contains(res.Message, "Cleaned up stale") {
+		t.Fatalf("isAlive !health message want still running, got %q", res.Message)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "proxy.pid")); !os.IsNotExist(err) {
-		t.Fatalf("isAlive !health pid not removed")
+	if _, err := os.Stat(filepath.Join(dir, "proxy.pid")); err != nil {
+		t.Fatalf("isAlive !health pid must be kept, stat err=%v", err)
 	}
 	// isAlive && health -> running + ss -tlnp>1 prompt (if linux and multiple listeners)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
