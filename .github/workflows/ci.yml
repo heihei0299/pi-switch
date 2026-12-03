@@ -62,8 +62,11 @@ jobs:
       - name: Deterministic functional smoke
         run: bash tool/functional-check.sh bin/pi-switch
 
-      - name: Test CLI platform selection
-        run: node --test tool/pi-switch.test.js
+      - name: Test tool scripts
+        run: node --test tool/
+
+      - name: Guard npm pack platforms
+        run: node tool/check-pack-platforms.mjs
 
   release-preflight:
     needs: [verify, build]
