@@ -70,7 +70,9 @@ The management API remains available under `/api/*`; `/` displays the WebUI reti
 
 Stopping a managed daemon verifies its process identity with a Linux pidfd. If pidfds are unavailable or blocked, `stop` fails closed instead of signaling a possibly reused PID.
 
-The management API binds to loopback by default. Binding to a non-loopback address requires a password; see the [management API security guide](archive/docs/management-api.md#security).
+The management API binds to `127.0.0.1:43110` by default, where it needs no credentials. Binding anywhere else — including `0.0.0.0` — requires a password from `PI_SWITCH_WEBUI_PASSWORD`, `~/.pi-switch/webui_password`, or `--generate-password`; with none of the three the process exits 1 before listening. An exposed listener authenticates with **HTTP Basic** and the fixed username `admin` (a `Bearer` token is rejected), while `/healthz` and `/health` stay reachable. Routes live under `/api/` — for example `/api/state`, `/api/webui/info`, `/api/models/gateway`, and `/api/gateway/health`. Paths that do not exist, such as `/api/health`, `/api/gateway`, and `/api/gateway/models`, answer 404; there are no compatibility aliases. See the [management API security guide](archive/docs/management-api.md#security).
+
+The proxy face (`/v1/*`) picks its authentication from its own bind address, and that is the intended rule: on loopback it serves without credentials, so `GET /v1/models` and `POST /v1/chat/completions` carry no `Authorization` header; a non-loopback proxy with no password rejects every `/v1/*` request, and once the shared password is configured it accepts only **HTTP Basic** `admin:<password>` (a `Bearer` token is rejected). A password on its own does not make a loopback listener demand Basic — binding beyond loopback is what installs the guard. `/healthz` and `/health` stay reachable either way.
 
 ## Common questions
 

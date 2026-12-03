@@ -70,7 +70,9 @@ pi-switch webui start --daemon
 
 停止受管后台进程时会用 Linux pidfd 校验并固定进程身份；若 pidfd 不可用或被安全策略拦截，`stop` 会安全拒绝，而不会按可能已复用的 PID 发送信号。
 
-管理 API 默认绑定 loopback。绑定非 loopback 地址需要密码，详见[管理 API 安全说明](archive/docs/management-api.md#security)。
+管理 API 默认绑定 `127.0.0.1:43110`，此时无需凭据。绑定到其他地址（包括 `0.0.0.0`）必须提供密码：来自 `PI_SWITCH_WEBUI_PASSWORD`、`~/.pi-switch/webui_password` 或 `--generate-password`；三者都没有时进程在开始监听前以状态码 1 退出。暴露的监听使用 **HTTP Basic**，用户名固定为 `admin`（`Bearer` 会被拒绝），`/healthz` 与 `/health` 保持可直接访问。接口都在 `/api/` 下，例如 `/api/state`、`/api/webui/info`、`/api/models/gateway`、`/api/gateway/health`；不存在的路径（如 `/api/health`、`/api/gateway`、`/api/gateway/models`）返回 404，没有兼容别名。详见[管理 API 安全说明](archive/docs/management-api.md#security)。
+
+代理面（`/v1/*`）同样按自身的监听地址决定鉴权，这是有意设计：回环监听不要求凭据，`GET /v1/models` 与 `POST /v1/chat/completions` 都无需 `Authorization` 头；非回环且没有密码时，所有 `/v1/*` 请求都会被拒绝，配置共享密码后只接受 **HTTP Basic** `admin:<密码>`（`Bearer` 会被拒绝）。单独设置密码不会让回环监听开始要求 Basic——只有绑定到回环之外才会启用这道守卫。两种情况下 `/healthz` 与 `/health` 都可直接访问。
 
 ## 常见问题
 
