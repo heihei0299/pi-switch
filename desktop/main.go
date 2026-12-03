@@ -2,7 +2,8 @@ package main
 
 import (
 	"errors"
-	"log"
+	"fmt"
+	"io"
 	"os"
 
 	"github.com/egoist/mygo"
@@ -10,17 +11,39 @@ import (
 )
 
 func main() {
+	os.Exit(runDesktop(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+// desktopRequestSingleInstanceLock and desktopRunApp are the GUI boundary
+// seams: production points them at mygo, while tests observe whether a code
+// path reached the event loop without starting a real one.
+var (
+	desktopRequestSingleInstanceLock = func() bool { return mygo.App.RequestSingleInstanceLock() }
+	desktopRunApp                    = func() error { return mygo.App.Run() }
+)
+
+// runDesktop is the whole entry point, so a caller can assert the CLI contract
+// (arguments, stdout, exit code) without launching a window.
+func runDesktop(args []string, stdout, stderr io.Writer) int {
+	// Answer the binary's own question before anything with side effects: no
+	// instance lock, no config read, no shell, no event loop.
+	if isDesktopVersionRequest(args) {
+		fmt.Fprintln(stdout, nativeBuildIdentityText())
+		return 0
+	}
 	mygo.App.SetName("pi-switch")
-	locked, err := validateDesktopArgsBeforeLock(os.Args[1:], mygo.App.RequestSingleInstanceLock)
+	locked, err := validateDesktopArgsBeforeLock(args, desktopRequestSingleInstanceLock)
 	if err != nil {
-		log.Fatal(err)
+		fmt.Fprintln(stderr, err)
+		return 1
 	}
 	if !locked {
-		return
+		return 0
 	}
-	shell, err := prepareDesktopShell(os.Args[1:])
+	shell, err := prepareDesktopShell(args)
 	if err != nil {
-		log.Fatal(err)
+		fmt.Fprintln(stderr, err)
+		return 1
 	}
 
 	mygo.App.SetMenu(shell.applicationMenu())
@@ -42,9 +65,17 @@ func main() {
 		}
 	})
 	mygo.App.WhenReady(shell.start)
-	if err := mygo.App.Run(); err != nil {
-		log.Fatal(err)
+	if err := desktopRunApp(); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
 	}
+	return 0
+}
+
+// isDesktopVersionRequest accepts exactly the documented spelling; aliases are
+// not added here, so unknown flags keep their current startup behaviour.
+func isDesktopVersionRequest(args []string) bool {
+	return len(args) == 1 && args[0] == "--version"
 }
 
 func validateDesktopArgsBeforeLock(args []string, requestLock func() bool) (bool, error) {
