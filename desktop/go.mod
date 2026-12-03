@@ -3,7 +3,7 @@ module github.com/heihei0299/pi-switch/desktop
 go 1.27.4
 
 require (
-	github.com/egoist/mygo v0.9.2
+	github.com/egoist/mygo v0.11.1
 	github.com/heihei0299/pi-switch v0.0.0
 )
 
