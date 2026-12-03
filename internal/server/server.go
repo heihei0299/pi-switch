@@ -137,9 +137,12 @@ func newMgmtRouter(opts MgmtAuthOptions) *gin.Engine {
 		// Management surface: system-contract 2.8 answers a bare string message.
 		r.Use(basicAuthMiddleware(opts.Password, managementUnauthorized, "/api"))
 	}
-	// Record the enforced mode for handlers that report it back to clients.
+	// Record the enforced mode for handlers that report it back to clients. The
+	// guard decision is recorded alongside it: the mode drops the password, so
+	// "a password is configured" cannot be re-derived from it afterwards.
+	guarded := authGuardRequired(opts)
 	r.Use(func(c *gin.Context) {
-		withAuthState(opts, c)
+		withAuthState(opts, guarded, c)
 		c.Next()
 	})
 	r.GET("/healthz", func(c *gin.Context) { c.JSON(200, gin.H{"status": "ok"}) })
@@ -265,19 +268,17 @@ func webUIPasswordPath() string {
 // Set/Get only accept string keys, so this constant is the key contract.
 const authStateCtxKey = "pi-switch.auth"
 
-func withAuthState(opts MgmtAuthOptions, c *gin.Context) {
+// authGuardCtxKey stores whether this listener installed the Basic guard. It is
+// a separate key because authStateCtxKey deliberately drops the password, so a
+// handler that only has the mode cannot tell a password-protected loopback
+// listener from an open one.
+const authGuardCtxKey = "pi-switch.auth.guarded"
+
+func withAuthState(opts MgmtAuthOptions, guarded bool, c *gin.Context) {
 	mode := opts
 	mode.Password = "" // never keep the secret in the request context
 	c.Set(authStateCtxKey, mode)
-}
-
-// effectiveBindHost resolves the posture for a request. An empty bind host means
-// every interface, so the safe reading is the wildcard, not local.
-func effectiveBindHost(host string) string {
-	if strings.TrimSpace(host) == "" {
-		return "0.0.0.0"
-	}
-	return host
+	c.Set(authGuardCtxKey, guarded)
 }
 
 // requestAuthOptions returns the auth mode in effect for this request. A
@@ -291,6 +292,19 @@ func requestAuthOptions(c *gin.Context) MgmtAuthOptions {
 		}
 	}
 	return MgmtAuthOptions{BindHost: "127.0.0.1"}
+}
+
+// requestAuthGuarded reports whether the request arrived at a listener whose
+// Basic guard is installed. Management routers always record it in the
+// auth-state middleware; the fallback re-runs the same rule on the recorded
+// bind address for a caller that skipped that middleware.
+func requestAuthGuarded(c *gin.Context) bool {
+	if v, ok := c.Get(authGuardCtxKey); ok {
+		if guarded, ok := v.(bool); ok {
+			return guarded
+		}
+	}
+	return authGuardRequired(requestAuthOptions(c))
 }
 
 // MgmtAuthOptions carries the *actual* bind address of the listener together

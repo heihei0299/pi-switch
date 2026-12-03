@@ -237,8 +237,10 @@ func TestMgmtAuth_HealthProbeStaysReachable(t *testing.T) {
 }
 
 // B6: the reported posture must match the posture actually enforced. The config
-// file declares loopback while the listener is exposed, so a handler reading
-// the config file reports authRequired:false and fails here.
+// file declares loopback in every case below, so a handler deriving the answer
+// from the file, or from IsLoopback alone, reports authRequired:false on a
+// listener that has already answered 401 — the client then sends credentials or
+// skips them based on a claim the server contradicts.
 func TestMgmtAuth_WebUIInfoReportsEnforcedPosture(t *testing.T) {
 	cfgPath := isolateConfig(t)
 	writeConfigFile(t, cfgPath, "127.0.0.1")
@@ -248,9 +250,22 @@ func TestMgmtAuth_WebUIInfoReportsEnforcedPosture(t *testing.T) {
 		t.Fatal("exposed listener reported authRequired=false, want true")
 	}
 
+	// A configured password installs the guard on a loopback listener too, so
+	// the report must say true and the route must really refuse anonymous use.
+	loopbackWithPassword := NewMgmtRouterWithAuth(MgmtAuthOptions{BindHost: "127.0.0.1", Password: testPassword})
+	if w := getAPI(loopbackWithPassword, "/api/config", nil); w.Code != http.StatusUnauthorized {
+		t.Fatalf("loopback listener with a password served /api/config without credentials: %d, want 401", w.Code)
+	}
+	if got := authRequired(t, loopbackWithPassword, map[string]string{"Authorization": basicAuthHeader("admin", testPassword)}); !got {
+		t.Fatal("loopback listener with a password reported authRequired=false, want true")
+	}
+
 	loopback := NewMgmtRouterWithAuth(MgmtAuthOptions{BindHost: "127.0.0.1"})
 	if got := authRequired(t, loopback, nil); got {
-		t.Fatal("loopback listener reported authRequired=true, want false")
+		t.Fatal("password-less loopback listener reported authRequired=true, want false")
+	}
+	if w := getAPI(loopback, "/api/config", nil); w.Code != http.StatusOK {
+		t.Fatalf("password-less loopback refused /api/config: %d, want 200", w.Code)
 	}
 }
 

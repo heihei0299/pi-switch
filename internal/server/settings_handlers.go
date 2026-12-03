@@ -42,10 +42,11 @@ func handleProxyStatus(c *gin.Context) {
 	c.JSON(200, gin.H{"running": res.Running, "message": res.Message, "pid": res.Pid, "host": res.Host, "port": res.Port, "startedAt": res.StartedAt})
 }
 func handleWebUIInfo(c *gin.Context) {
-	// Report the posture this listener actually enforces; the config file does
-	// not know the bind address, so deriving it there misreports exposed setups.
-	auth := requestAuthOptions(c)
-	c.JSON(200, gin.H{"authRequired": !IsLoopback(effectiveBindHost(auth.BindHost))})
+	// Report the posture this listener actually enforces: whether the Basic
+	// guard was installed. Deriving it from the bind host alone said "no
+	// credentials needed" on a password-protected loopback listener that had
+	// already answered /api/* with 401.
+	c.JSON(200, gin.H{"authRequired": requestAuthGuarded(c)})
 }
 
 func handleInit(c *gin.Context) { c.JSON(501, notImplemented("config init")) }
