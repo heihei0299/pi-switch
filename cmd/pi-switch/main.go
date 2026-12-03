@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"regexp"
 	"sort"
@@ -116,7 +117,7 @@ func main() {
 	case "proxy":
 		os.Exit(handleProxy(args[1:]))
 	case "webui":
-		handleWebUI(args[1:])
+		os.Exit(handleWebUI(args[1:]))
 	case "tui":
 		if len(args) > 1 && (args[1] == "-h" || args[1] == "--help") {
 			fmt.Println("Usage: pi-switch tui  — launch bubbletea TUI (profile switch, gateway publish, stats)")
@@ -288,21 +289,57 @@ func startProxy(host string, port int) {
 	}
 }
 
-func startWebUIMode(host string, port int, isDaemon bool) {
+func startWebUIMode(host string, port int, isDaemon bool) int {
 	if isDaemon {
 		// Resolve before spawning so an exposed bind without credentials fails
 		// here, and so a generated password already exists for the child.
 		mustResolveBindAuth(host)
-		res, err := bootstrap.NewProxyControlService().Start(proxycontrol.WebUI, host, uint16(port))
+		res, err := newDaemonControl().Start(proxycontrol.WebUI, host, uint16(port))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%v\n", err)
-			os.Exit(1)
+			return 1
+		}
+		// Start is idempotent: a daemon bound elsewhere answers instead of
+		// moving. Reporting success for the requested port would claim a
+		// listener that does not exist, so fail and leave the daemon alone.
+		if res.Running && daemonBindingDiffers(res, host, port) {
+			fmt.Fprintf(os.Stderr, "webui is already running at %s, not the requested %s; stop it first with \"pi-switch webui stop\", then start again with --port %d\n",
+				daemonBinding(res), net.JoinHostPort(host, strconv.Itoa(port)), port)
+			return 1
 		}
 		fmt.Println(res.Message)
-		os.Exit(0)
+		return 0
 	}
 	startWebUI(host, port)
+	return 0
 }
+
+// daemonBindingDiffers compares the address the daemon reports with the one
+// just requested. A result without host/port cannot be compared, so it keeps
+// the previous success behaviour rather than guessing.
+func daemonBindingDiffers(res proxycontrol.Result, host string, port int) bool {
+	if res.Host == nil || res.Port == nil {
+		return false
+	}
+	return *res.Host != host || int(*res.Port) != port
+}
+
+func daemonBinding(res proxycontrol.Result) string {
+	if res.Host == nil || res.Port == nil {
+		return "an unreported address"
+	}
+	return net.JoinHostPort(*res.Host, strconv.Itoa(int(*res.Port)))
+}
+
+// daemonControl is the process-control boundary: tests replace newDaemonControl
+// to observe what the CLI asked for without spawning a real daemon.
+type daemonControl interface {
+	Start(proxycontrol.Target, string, uint16) (proxycontrol.Result, error)
+	Stop(proxycontrol.Target) (proxycontrol.Result, error)
+	Status(proxycontrol.Target) (proxycontrol.Result, error)
+}
+
+var newDaemonControl = func() daemonControl { return bootstrap.NewProxyControlService() }
 
 func printProxyUsage() {
 	fmt.Print(`Usage: pi-switch proxy [start|stop|status] [--host HOST] [--port PORT] [--daemon] [--generate-password]
@@ -377,7 +414,7 @@ func runProxyStart(args []string) int {
 	return 0
 }
 
-func handleWebUI(args []string) {
+func handleWebUI(args []string) int {
 	if len(args) == 0 {
 		args = []string{"start"}
 	}
@@ -385,7 +422,7 @@ func handleWebUI(args []string) {
 	// before it: `webui start --help` used to be dropped and start the server.
 	if wantsHelp(args) {
 		fmt.Println("Usage: pi-switch webui [start|stop|status] [--host HOST] [--port PORT] [--daemon] [--generate-password]")
-		os.Exit(0)
+		return 0
 	}
 	sub := args[0]
 	rest := []string{}
@@ -395,32 +432,31 @@ func handleWebUI(args []string) {
 	switch sub {
 	case "-h", "--help", "help":
 		fmt.Println("Usage: pi-switch webui [start|stop|status] [--host HOST] [--port PORT] [--daemon] [--generate-password]")
-		os.Exit(0)
+		return 0
 	case "start":
 		host, port, isDaemon, err := parseHostPort(rest, "127.0.0.1", 43110)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+			return 1
 		}
-		startWebUIMode(host, port, isDaemon)
+		return startWebUIMode(host, port, isDaemon)
 	case "stop":
-		if stopDaemon(proxycontrol.WebUI) != 0 {
-			os.Exit(1)
-		}
+		return stopDaemon(proxycontrol.WebUI)
 	case "status":
 		res, _ := bootstrap.NewProxyControlService().Status(proxycontrol.WebUI)
 		fmt.Println(res.Message)
 		if !res.Running {
-			os.Exit(1)
+			return 1
 		}
 	default:
 		host, port, isDaemon, err := parseHostPort(args, "127.0.0.1", 43110)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+			return 1
 		}
-		startWebUIMode(host, port, isDaemon)
+		return startWebUIMode(host, port, isDaemon)
 	}
+	return 0
 }
 
 func stopDaemon(service proxycontrol.Target) int {
