@@ -50,40 +50,6 @@ func handleModels(c *gin.Context) {
 }
 
 // --- proxy helpers ---
-// pinChannelAttempts keeps only attempts hitting the pinned channel of its
-// supplier. Empty pin (legacy/bare ids) keeps everything: failover, weight
-// order and retry rounds are untouched.
-func pinChannelAttempts(cfg *config.PiSwitchConfig, attempts []attempt, candidates []string, pinned string) []attempt {
-	if pinned == "" || cfg == nil {
-		return attempts
-	}
-	supplier := ""
-	if len(candidates) > 0 {
-		supplier = candidates[0]
-	}
-	prof, ok := cfg.Profiles[supplier]
-	if !ok {
-		return attempts
-	}
-	ups := prof.ResolvedUpstreams()
-	keep := map[int]bool{}
-	for idx, u := range ups {
-		name := ""
-		if u.Name != nil {
-			name = *u.Name
-		}
-		if name == pinned {
-			keep[idx] = true
-		}
-	}
-	out := make([]attempt, 0, len(attempts))
-	for _, att := range attempts {
-		if att.ref.name == supplier && keep[att.ref.upsIdx] {
-			out = append(out, att)
-		}
-	}
-	return out
-}
 func conversationIDFrom(headers http.Header, body map[string]interface{}, source string) (string, string) {
 	id := ""
 	if v := headers.Get("x-conversation-id"); v != "" {
