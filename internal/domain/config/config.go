@@ -208,6 +208,9 @@ func ParseConfig(b []byte, defaults PiSwitchConfig) (PiSwitchConfig, error) {
 			if err := json.Unmarshal(profileRaw, &profile); err != nil {
 				return PiSwitchConfig{}, fmt.Errorf("profiles.%s: %w", name, err)
 			}
+			if err := migrateLegacyFlatProfile(profileRaw, &profile); err != nil {
+				return PiSwitchConfig{}, fmt.Errorf("profiles.%s: %w", name, err)
+			}
 			cfg.Profiles[name] = profile
 		}
 	}
@@ -218,4 +221,63 @@ func ParseConfig(b []byte, defaults PiSwitchConfig) (PiSwitchConfig, error) {
 	}
 	cfg.Version = normalizeConfigVersion(cfg.Version)
 	return cfg, nil
+}
+
+// migrateLegacyFlatProfile materializes the v1 flat profile shape (profile-level
+// models/exposedModels, no upstreams) as the "main" channel — the same channel
+// EnsureMutationChannel would write. ResolveRoute only walks Upstreams, so
+// without this the flat model pool never reaches routing and the profile is
+// unroutable. Profiles that already declare upstreams are left alone: their flat
+// model fields are stale and must not add a second exposure.
+func migrateLegacyFlatProfile(raw json.RawMessage, profile *ProviderProfile) error {
+	if len(profile.Upstreams) > 0 {
+		return nil
+	}
+	var flat struct {
+		Models        []ModelEntry `json:"models"`
+		ExposedModels []string     `json:"exposedModels"`
+	}
+	if err := json.Unmarshal(raw, &flat); err != nil {
+		return err
+	}
+	if len(flat.Models) == 0 {
+		return nil
+	}
+	name := "main"
+	profile.Upstreams = []Upstream{{
+		Name:          &name,
+		API:           profile.API,
+		ResponsesMode: profile.ResponsesMode,
+		BaseURL:       profile.BaseURL,
+		APIKey:        profile.APIKey,
+		Headers:       profile.Headers,
+		Models:        flat.Models,
+		ExposedModels: flatExposure(flat.Models, flat.ExposedModels),
+	}}
+	return nil
+}
+
+// flatExposure applies the legacy exposure rule documented in
+// legacy/src/core.js:140-159: an empty exposedModels exposes the whole pool, a
+// non-empty one exposes only the pool entries it names, in pool order.
+func flatExposure(models []ModelEntry, exposed []string) []string {
+	ids := make([]string, 0, len(models))
+	if len(exposed) == 0 {
+		for _, model := range models {
+			if model.ID != "" {
+				ids = append(ids, model.ID)
+			}
+		}
+		return ids
+	}
+	wanted := make(map[string]bool, len(exposed))
+	for _, id := range exposed {
+		wanted[id] = true
+	}
+	for _, model := range models {
+		if model.ID != "" && wanted[model.ID] {
+			ids = append(ids, model.ID)
+		}
+	}
+	return ids
 }

@@ -197,8 +197,9 @@ func TestProfileCRUD_RejectsUnknownAPI(t *testing.T) {
 	}
 }
 
-// FINAL-02：advisory 必须能发现磁盘上已有的不可代理 API（旧配置、手工改盘、降级场景），
-// 且旧 flat profile 的路径按 profile 报。
+// FINAL-02：advisory 必须能发现磁盘上已有的不可代理 API（旧配置、手工改盘、降级场景）。
+// flat profile 在加载时被迁移成 main 渠道（domain/config.ParseConfig），所以诊断路径
+// 是迁移后渠道的 profiles.p.upstreams[0].api，而不是 profile 顶层。
 func TestValidate_ReportsKnownButUnproxyableAPI(t *testing.T) {
 	isolateConfig(t)
 	flat := `{"version":2,"profiles":{"p":{"api":"` + protocol.GoogleGenerativeAI + `","responsesMode":"auto","baseUrl":"https://example.test/v1","apiKey":"k","models":[{"id":"m1"}]}}}`
@@ -217,7 +218,7 @@ func TestValidate_ReportsKnownButUnproxyableAPI(t *testing.T) {
 	for _, issue := range issues {
 		path, _ := issue["path"].(string)
 		message, _ := issue["message"].(string)
-		if path == "profiles.p.api" && strings.Contains(message, protocol.GoogleGenerativeAI) {
+		if path == "profiles.p.upstreams[0].api" && strings.Contains(message, protocol.GoogleGenerativeAI) {
 			if level, _ := issue["level"].(string); level != "error" {
 				t.Fatalf("capability issue level = %q, want error: %v", level, issue)
 			}
@@ -225,7 +226,7 @@ func TestValidate_ReportsKnownButUnproxyableAPI(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Fatalf("validate must report the known-but-unproxyable api at profiles.p.api; got %v", issues)
+		t.Fatalf("validate must report the known-but-unproxyable api at profiles.p.upstreams[0].api; got %v", issues)
 	}
 }
 
