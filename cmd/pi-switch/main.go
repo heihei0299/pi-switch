@@ -756,7 +756,11 @@ func handleProvider(args []string) int {
 			fmt.Fprintf(os.Stderr, "unknown profile %q\n", args[1])
 			return 1
 		}
-		b, _ := json.MarshalIndent(prof, "", "  ")
+		b, err := providerShowJSON(prof)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "provider show: %v\n", err)
+			return 1
+		}
 		fmt.Println(string(b))
 	case "use":
 		if len(args) < 2 {
@@ -1288,4 +1292,19 @@ func redactURLText(s string) (string, bool) {
 		return s, false
 	}
 	return prefix + authority + path + fragment, true
+}
+
+// providerShowJSON renders `provider show` with credentials replaced. The walk
+// happens on the marshaled profile because headers are a free-form map: a typed
+// walk would only ever visit the fields this version knows about.
+func providerShowJSON(prof domainconfig.ProviderProfile) ([]byte, error) {
+	raw, err := json.Marshal(prof)
+	if err != nil {
+		return nil, err
+	}
+	var doc interface{}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, err
+	}
+	return json.MarshalIndent(redactSecrets(doc), "", "  ")
 }
