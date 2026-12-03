@@ -35,6 +35,7 @@ func writeTempConfig(t *testing.T, dir, upstreamURL string, withCost bool) strin
 				"responsesMode":"auto",
 				"baseUrl":%q,
 				"apiKey":"sk-test",
+				"upstreams":[{"name":"main","api":"openai-completions","baseUrl":%q,"apiKey":"sk-test","models":[{"id":"gpt-4o-mini","contextWindow":128000,"maxTokens":16384%s}],"exposedModels":["gpt-4o-mini"]}],
 				"models":[{"id":"gpt-4o-mini","contextWindow":128000,"maxTokens":16384%s}]
 			}
 		},
@@ -46,11 +47,17 @@ func writeTempConfig(t *testing.T, dir, upstreamURL string, withCost bool) strin
 			"web":{"host":"127.0.0.1","port":43110},
 			"conversationSource":"sessionScan"
 		}
-	}`, upstreamURL, costJSON)
+	}`, upstreamURL, upstreamURL, costJSON, costJSON)
 	path := filepath.Join(dir, "config.json")
 	if err := os.WriteFile(path, []byte(cfg), 0644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
+	sessDir := filepath.Join(dir, "sessions")
+	if err := os.MkdirAll(sessDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PI_CODING_AGENT_SESSION_DIR", sessDir)
+	t.Setenv("PI_AGENT_SESSIONS", sessDir)
 	return path
 }
 
@@ -106,7 +113,6 @@ func ioReadAll(r interface{ Read([]byte) (int, error) }) ([]byte, error) {
 }
 
 func TestSingleSupplier_ProxyPassthroughAndStats(t *testing.T) {
-	t.Skip("failover removed, test skipped")
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "requests.db")
 	var captured string
@@ -175,7 +181,6 @@ func TestSingleSupplier_ProxyPassthroughAndStats(t *testing.T) {
 }
 
 func TestSingleSupplier_UnlabeledConversation(t *testing.T) {
-	t.Skip("failover removed, test skipped")
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "requests.db")
 	mock := newMockUpstream(t, nil, nil)
@@ -212,7 +217,6 @@ func TestSingleSupplier_UnlabeledConversation(t *testing.T) {
 }
 
 func TestSingleSupplier_ClampRequestedExceedsRewritten(t *testing.T) {
-	t.Skip("failover removed, test skipped")
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "requests.db")
 	var capturedMax int
@@ -249,7 +253,6 @@ func TestSingleSupplier_ClampRequestedExceedsRewritten(t *testing.T) {
 }
 
 func TestSingleSupplier_CostNilWhenNoRatesAndOldRowCompatibility(t *testing.T) {
-	t.Skip("failover removed, test skipped")
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "requests.db")
 	// Create old DB without cost column

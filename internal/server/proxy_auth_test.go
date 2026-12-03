@@ -25,11 +25,16 @@ func postInference(r http.Handler, path, body string, headers map[string]string)
 	return w
 }
 
-// B1: a loopback proxy stays open — local development and the existing test
-// suite must not start demanding credentials. Asserted on a route that answers
-// without an upstream call, so the result cannot be confused with an upstream
-// rejection (an upstream 401 is text/plain; this middleware answers JSON).
-func TestProxyAuth_LoopbackStaysOpen(t *testing.T) {
+// B1 — BY DESIGN, not a vulnerability: a loopback proxy serves without
+// credentials. The guard in NewProxyRouterWithAuth is installed from the bind
+// address, not from whether a password exists, so `GET /v1/models` answering 200
+// with no Authorization header on 127.0.0.1 is the intended posture. The same
+// rule is stated for users in README ("Loopback proxy: no credentials").
+//
+// Asserted on a route that answers without an upstream call, so the result
+// cannot be confused with an upstream rejection (an upstream 401 is text/plain;
+// this middleware answers JSON).
+func TestProxyAuth_LoopbackServesWithoutCredentialsByDesign(t *testing.T) {
 	cfgPath := isolateConfig(t)
 	writeConfigFile(t, cfgPath, "127.0.0.1")
 	r := NewProxyRouterWithAuth(MgmtAuthOptions{BindHost: "127.0.0.1"})
@@ -40,6 +45,25 @@ func TestProxyAuth_LoopbackStaysOpen(t *testing.T) {
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("GET /v1/models on loopback = %d, want 200 (%s)", w.Code, w.Body.String())
+	}
+}
+
+// B1a — BY DESIGN: configuring a password does not by itself turn the guard on.
+// Only a non-loopback bind does (B2/B3). A loopback listener therefore keeps
+// serving /v1/* without Basic even when the shared password is set; treating
+// that 200 as a bug would invert the documented rule.
+func TestProxyAuth_LoopbackPasswordDoesNotEnableTheGuard(t *testing.T) {
+	cfgPath := isolateConfig(t)
+	writeConfigFile(t, cfgPath, "127.0.0.1")
+	r := NewProxyRouterWithAuth(MgmtAuthOptions{BindHost: "127.0.0.1", Password: testPassword})
+
+	w := getAPI(r, "/v1/models", nil)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /v1/models on loopback with a password configured = %d, want 200 (%s)", w.Code, w.Body.String())
+	}
+	if got := w.Header().Get("WWW-Authenticate"); got != "" {
+		t.Fatalf("loopback with a password configured answered a challenge %q; the guard must stay off on loopback", got)
 	}
 }
 
@@ -101,7 +125,9 @@ func TestProxyAuth_RejectionIsTheMiddlewareAnswer(t *testing.T) {
 	}
 }
 
-// B2: an exposed proxy without credentials must refuse the inference routes.
+// B2 — the other half of the by-design rule B1 documents: an exposed
+// (non-loopback) proxy without a password refuses the inference routes, so an
+// open loopback listener never implies an open network listener.
 func TestProxyAuth_NonLoopbackWithoutPasswordIsRejected(t *testing.T) {
 	cfgPath := isolateConfig(t)
 	writeConfigFile(t, cfgPath, "127.0.0.1") // config keeps saying loopback

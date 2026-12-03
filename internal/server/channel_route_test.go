@@ -4,67 +4,84 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
 
-// S9b: 三段 id 精确路由到渠道凭证：sup/bk/b1 只打 bk 渠道，
-// 上游收到裸模型名；未暴露的三段 id 502。
+// S9b: a bare model id routes to the channel that exposes it, carrying that
+// channel's credentials, and the upstream receives the bare model name. A bare
+// id that no channel exposes is 502 no_route and reaches no upstream.
 
-func TestProxyRoute_ChannelPinnedID(t *testing.T) {
-	t.Skip("failover removed, test skipped")
+func TestProxyRoute_ChannelPinnedByBareModel(t *testing.T) {
 	dir := t.TempDir()
-	var gotA, gotB []string
-	mockA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body map[string]interface{}
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		gotA = append(gotA, body["model"].(string))
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"a","object":"chat.completion","choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
-	}))
+	var gotA, gotB, authA, authB []string
+	record := func(got, auth *[]string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]interface{}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			*got = append(*got, body["model"].(string))
+			*auth = append(*auth, r.Header.Get("Authorization"))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"c","object":"chat.completion","model":"m1","choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+		}
+	}
+	mockA := httptest.NewServer(record(&gotA, &authA))
 	defer mockA.Close()
-	mockB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body map[string]interface{}
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		gotB = append(gotB, body["model"].(string))
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"b","object":"chat.completion","choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
-	}))
+	mockB := httptest.NewServer(record(&gotB, &authB))
 	defer mockB.Close()
 	cfgJSON := `{"version":2,"current":"sup","profiles":{
 		"sup":{"api":"openai-completions","responsesMode":"auto","baseUrl":"http://x","apiKey":"k","models":[],"upstreams":[
 			{"name":"main","baseUrl":"` + mockA.URL + `","apiKey":"ka","models":[{"id":"m1","contextWindow":100,"maxTokens":10}],"exposedModels":["m1"]},
 			{"name":"bk","baseUrl":"` + mockB.URL + `","apiKey":"kb","models":[{"id":"b1","contextWindow":200,"maxTokens":20}],"exposedModels":["b1"]}]}},
-		"settings":{"providerPrefix":"pi-switch"}}`
-	p := writeChannelConfig(t, dir, cfgJSON)
-	_ = p
+		"settings":{"providerPrefix":"pi-switch","conversationSource":"off"}}`
+	writeChannelConfig(t, dir, cfgJSON)
+	sessDir := filepath.Join(dir, "sessions")
+	if err := os.MkdirAll(sessDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PI_CODING_AGENT_SESSION_DIR", sessDir)
+	t.Setenv("PI_AGENT_SESSIONS", sessDir)
+
 	r := NewProxyRouter()
-	post := func(model string) int {
+	post := func(model string) (int, string) {
 		w := httptest.NewRecorder()
 		req, _ := http.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":`+jsonString(model)+`,"messages":[]}`))
 		req.Header.Set("Content-Type", "application/json")
 		r.ServeHTTP(w, req)
-		return w.Code
+		return w.Code, w.Body.String()
 	}
-	if code := post("sup/bk/b1"); code != 200 {
-		t.Fatalf("pinned route code = %d, want 200", code)
+
+	if code, body := post("b1"); code != 200 {
+		t.Fatalf("bare b1 route code = %d, want 200, body=%s", code, body)
 	}
 	if len(gotB) != 1 || gotB[0] != "b1" {
 		t.Fatalf("bk upstream got %v, want [b1]", gotB)
 	}
+	if len(authB) != 1 || authB[0] != "Bearer kb" {
+		t.Fatalf("bk upstream auth = %v, want [Bearer kb]", authB)
+	}
 	if len(gotA) != 0 {
 		t.Fatalf("main upstream got %v, want untouched", gotA)
 	}
-	if code := post("sup/main/m1"); code != 200 {
-		t.Fatalf("main route code = %d, want 200", code)
+
+	if code, body := post("m1"); code != 200 {
+		t.Fatalf("bare m1 route code = %d, want 200, body=%s", code, body)
 	}
-	// 未暴露的三段 id 不 pin，走既有 current 回退语义（与二段 id 一致）：
-	// 去前缀后按裸名转发到主渠道。
-	if code := post("sup/bk/ghost"); code != 200 {
-		t.Fatalf("fallback route code = %d, want 200", code)
+	if len(gotA) != 1 || gotA[0] != "m1" {
+		t.Fatalf("main upstream got %v, want [m1]", gotA)
 	}
-	if len(gotA) == 0 || gotA[len(gotA)-1] != "bk/ghost" {
-		t.Fatalf("fallback upstream got %v, want last bk/ghost", gotA)
+	if len(authA) != 1 || authA[0] != "Bearer ka" {
+		t.Fatalf("main upstream auth = %v, want [Bearer ka]", authA)
+	}
+
+	// A bare id no channel exposes is not routed anywhere.
+	if code, body := post("ghost"); code != 502 || !strings.Contains(body, "no_route") {
+		t.Fatalf("unexposed bare id = %d %s, want 502 no_route", code, body)
+	}
+	if len(gotA) != 1 || len(gotB) != 1 {
+		t.Fatalf("unexposed id must not reach upstreams: main=%v bk=%v", gotA, gotB)
 	}
 }
 

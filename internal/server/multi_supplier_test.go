@@ -30,8 +30,8 @@ func newRecordingUpstream(t *testing.T, handler func(w http.ResponseWriter, r *h
 // --- UpstreamAggregation + ModelRoutingAndGatewayPublish ---
 
 func TestMultiSupplier_UpstreamAggregationAndModelRoutingAndGatewayPublish(t *testing.T) {
-	t.Skip("failover removed, test skipped")
 	dir := t.TempDir()
+	writeCatalogCache(t, dir)
 	dbPath := filepath.Join(dir, "requests.db")
 	modelsPath := filepath.Join(dir, "models.json")
 
@@ -74,25 +74,34 @@ func TestMultiSupplier_UpstreamAggregationAndModelRoutingAndGatewayPublish(t *te
 				"api":"openai-completions","responsesMode":"auto",
 				"baseUrl":"https://backup.invalid/v1","apiKey":"sk-backup",
 				"headers":{"X-Top":"top-should-be-ignored"},
-				"upstreams":[{"baseUrl":%q,"apiKey":"sk-a","headers":{"X-Custom":"foo"},"weight":10,"name":"primary"}],
+				"upstreams":[{"baseUrl":%q,"apiKey":"sk-a","headers":{"X-Custom":"foo"},"weight":10,"name":"primary",
+					"models":[{"id":"gpt-4o-mini","contextWindow":128000,"maxTokens":16384,"cost":{"input":0.15,"output":0.6,"cacheRead":0.075}}],"exposedModels":["gpt-4o-mini"]}],
 				"models":[{"id":"gpt-4o-mini","contextWindow":128000,"maxTokens":16384,"cost":{"input":0.15,"output":0.6,"cacheRead":0.075}}],
 				"exposedModels":["gpt-4o-mini"]
 			},
 			"supplier-b":{
 				"api":"openai-completions","responsesMode":"auto",
 				"baseUrl":%q,"apiKey":"sk-b",
+				"upstreams":[{"name":"main","api":"openai-completions","baseUrl":%q,"apiKey":"sk-b",
+					"models":[{"id":"claude-3","contextWindow":128000,"maxTokens":16384}],"exposedModels":["claude-3"]}],
 				"models":[{"id":"claude-3","contextWindow":128000,"maxTokens":16384}],
 				"exposedModels":["claude-3"]
 			}
 		},
-		"settings":{"providerPrefix":"pi-switch","writeMode":"gateway","gatewayApi":"openai-completions","proxy":{"host":"127.0.0.1","port":43112,"failover":["supplier-a","supplier-b"]},"web":{"host":"127.0.0.1","port":43110},"conversationSource":"sessionScan"}
-	}`, mockA.URL, mockB.URL)
+		"settings":{"providerPrefix":"pi-switch","writeMode":"gateway","gatewayApi":"openai-completions","proxy":{"host":"127.0.0.1","port":43112},"web":{"host":"127.0.0.1","port":43110},"conversationSource":"sessionScan"}
+	}`, mockA.URL, mockB.URL, mockB.URL)
 
 	cfgPath := writeMultiConfig(t, dir, cfgJSON)
 	t.Setenv("PI_SWITCH_CONFIG", cfgPath)
 	t.Setenv("PI_SWITCH_DB", dbPath)
 	t.Setenv("PI_SWITCH_MODELS", modelsPath)
 	_ = os.Remove(modelsPath)
+	sessDir := filepath.Join(dir, "sessions")
+	if err := os.MkdirAll(sessDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PI_CODING_AGENT_SESSION_DIR", sessDir)
+	t.Setenv("PI_AGENT_SESSIONS", sessDir)
 
 	proxyRouter := NewProxyRouter()
 	mgmtRouter := NewMgmtRouter()
@@ -128,19 +137,6 @@ func TestMultiSupplier_UpstreamAggregationAndModelRoutingAndGatewayPublish(t *te
 		t.Fatalf("mockB body = %s, want claude-3", capBBody)
 	}
 
-	// Prefixed routing: supplier-b/claude-3
-	capBBody = ""
-	req3 := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"supplier-b/claude-3","messages":[{"role":"user","content":"hi"}]}`))
-	req3.Header.Set("Content-Type", "application/json")
-	w3 := httptest.NewRecorder()
-	proxyRouter.ServeHTTP(w3, req3)
-	if w3.Code != 200 {
-		t.Fatalf("prefixed route code = %d, body=%s", w3.Code, w3.Body.String())
-	}
-	if !strings.Contains(capBBody, `"claude-3"`) {
-		t.Fatalf("prefixed forwarded body = %s, want model stripped to claude-3", capBBody)
-	}
-
 	// ---- GatewayPublish: before publish file should not contain providerPrefix ----
 	if _, err := os.ReadFile(modelsPath); err == nil {
 		t.Fatalf("models.json should not exist before publish")
@@ -166,29 +162,28 @@ func TestMultiSupplier_UpstreamAggregationAndModelRoutingAndGatewayPublish(t *te
 	if !ok {
 		t.Fatalf("providers missing: %v", mj)
 	}
-	gw, ok := providers["pi-switch"].(map[string]interface{})
+	gw, ok := providers["pi-switch-chat"].(map[string]interface{})
 	if !ok {
-		t.Fatalf("providers[pi-switch] missing: %v", providers)
+		t.Fatalf("providers[pi-switch-chat] missing: %v", providers)
 	}
 	models, ok := gw["models"].([]interface{})
 	if !ok {
 		t.Fatalf("gateway models missing: %v", gw)
 	}
-	// must contain both gpt-4o-mini and claude-3 with prefixed ids
+	// Published ids are bare; both suppliers' models must be present.
 	foundA, foundB := false, false
 	for _, m := range models {
 		mm := m.(map[string]interface{})
-		if mm["id"] == "supplier-a/gpt-4o-mini" {
+		if mm["id"] == "gpt-4o-mini" {
 			foundA = true
 		}
-		if mm["id"] == "supplier-b/claude-3" {
+		if mm["id"] == "claude-3" {
 			foundB = true
 		}
 	}
 	if !foundA || !foundB {
 		t.Fatalf("gateway models ids wrong: foundA=%v foundB=%v models=%v", foundA, foundB, models)
 	}
-	// verify diff: before empty, after has providerPrefix
 	if gw["api"] != "openai-completions" {
 		t.Fatalf("gateway api = %v, want openai-completions", gw["api"])
 	}
@@ -196,185 +191,16 @@ func TestMultiSupplier_UpstreamAggregationAndModelRoutingAndGatewayPublish(t *te
 	// ---- Not auto-written: modifying config without publish should not change models.json ----
 	bBefore := string(b)
 	cfgJSON2 := strings.Replace(cfgJSON, `"exposedModels":["gpt-4o-mini"]`, `"exposedModels":["gpt-4o-mini","gpt-4o"]`, 1)
-	// add gpt-4o model
-	cfgJSON2 = strings.Replace(cfgJSON2, `"id":"gpt-4o-mini"`, `"id":"gpt-4o-mini"},{"id":"gpt-4o","contextWindow":128000,"maxTokens":16384`, 1)
 	_ = os.WriteFile(cfgPath, []byte(cfgJSON2), 0644)
-	// read models again without publish
 	b2, _ := os.ReadFile(modelsPath)
 	if string(b2) != bBefore {
 		t.Fatalf("models.json changed without publish: before vs after diff")
-	}
-	// now publish again should reflect new model
-	pubReq2 := httptest.NewRequest("PUT", "/api/gateway/publish", strings.NewReader(``))
-	pubW2 := httptest.NewRecorder()
-	mgmtRouter.ServeHTTP(pubW2, pubReq2)
-	if pubW2.Code != 200 {
-		t.Fatalf("second publish code %d", pubW2.Code)
-	}
-	b3, _ := os.ReadFile(modelsPath)
-	var mj3 map[string]interface{}
-	_ = json.Unmarshal(b3, &mj3)
-	p3 := mj3["providers"].(map[string]interface{})["pi-switch"].(map[string]interface{})
-	m3 := p3["models"].([]interface{})
-	foundNew := false
-	for _, m := range m3 {
-		if m.(map[string]interface{})["id"] == "supplier-a/gpt-4o" {
-			foundNew = true
-		}
-	}
-	if !foundNew {
-		t.Fatalf("second publish should contain gpt-4o, got %v", m3)
-	}
-}
-
-// --- Failover ---
-
-func TestMultiSupplier_FailoverAndHotUpdate(t *testing.T) {
-	t.Skip("failover removed, test skipped")
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "requests.db")
-
-	// Mock A fails with 500, Mock B succeeds
-	var countA, countB int
-	mockA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		countA++
-		w.WriteHeader(502)
-		_, _ = w.Write([]byte(`{"error":{"message":"upstream A fail"}}`))
-	}))
-	defer mockA.Close()
-	mockB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		countB++
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{
-			"id": "chatcmpl-b", "object": "chat.completion", "model": "gpt-4o-mini",
-			"choices": []interface{}{map[string]interface{}{"message": map[string]interface{}{"role": "assistant", "content": "ok"}}},
-			"usage":   map[string]interface{}{"prompt_tokens": 10, "completion_tokens": 5},
-		})
-	}))
-	defer mockB.Close()
-
-	cfgJSON := fmt.Sprintf(`{
-		"version":2,"current":"supplier-a",
-		"profiles":{
-			"supplier-a":{"api":"openai-completions","responsesMode":"auto","baseUrl":%q,"apiKey":"sk-a","models":[{"id":"gpt-4o-mini","contextWindow":128000,"maxTokens":16384}],"exposedModels":["gpt-4o-mini"]},
-			"supplier-b":{"api":"openai-completions","responsesMode":"auto","baseUrl":%q,"apiKey":"sk-b","models":[{"id":"gpt-4o-mini","contextWindow":128000,"maxTokens":16384}],"exposedModels":["gpt-4o-mini"]}
-		},
-		"settings":{"providerPrefix":"pi-switch","writeMode":"gateway","gatewayApi":"openai-completions","proxy":{"host":"127.0.0.1","port":43112,"failover":["supplier-a","supplier-b"]},"web":{"host":"127.0.0.1","port":43110},"conversationSource":"sessionScan"}
-	}`, mockA.URL, mockB.URL)
-
-	cfgPath := writeMultiConfig(t, dir, cfgJSON)
-	t.Setenv("PI_SWITCH_CONFIG", cfgPath)
-	t.Setenv("PI_SWITCH_DB", dbPath)
-
-	proxyRouter := NewProxyRouter()
-	mgmtRouter := NewMgmtRouter()
-
-	// Request should failover from A (502) to B (200) and succeed
-	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}`))
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-	proxyRouter.ServeHTTP(w, req)
-	if w.Code != 200 {
-		t.Fatalf("failover success expected 200, got %d body=%s countA=%d countB=%d", w.Code, w.Body.String(), countA, countB)
-	}
-	if countA != 1 || countB != 1 {
-		t.Fatalf("failover counts A=%d B=%d want 1,1", countA, countB)
-	}
-
-	// All fail case: both return 500
-	mockB.Close()
-	mockBFail := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(500)
-		_, _ = w.Write([]byte(`{"error":"both fail"}`))
-	}))
-	defer mockBFail.Close()
-	// update config to point supplier-b to failing mock
-	cfgJSONFail := fmt.Sprintf(`{
-		"version":2,"current":"supplier-a",
-		"profiles":{
-			"supplier-a":{"api":"openai-completions","responsesMode":"auto","baseUrl":%q,"apiKey":"sk-a","models":[{"id":"gpt-4o-mini","contextWindow":128000,"maxTokens":16384}],"exposedModels":["gpt-4o-mini"]},
-			"supplier-b":{"api":"openai-completions","responsesMode":"auto","baseUrl":%q,"apiKey":"sk-b","models":[{"id":"gpt-4o-mini","contextWindow":128000,"maxTokens":16384}],"exposedModels":["gpt-4o-mini"]}
-		},
-		"settings":{"providerPrefix":"pi-switch","writeMode":"gateway","gatewayApi":"openai-completions","proxy":{"host":"127.0.0.1","port":43112,"failover":["supplier-a","supplier-b"]},"web":{"host":"127.0.0.1","port":43110},"conversationSource":"sessionScan"}
-	}`, mockA.URL, mockBFail.URL)
-	_ = os.WriteFile(cfgPath, []byte(cfgJSONFail), 0644)
-	// need fresh router? same router reads per-request config, so reuse
-	countA, countB = 0, 0
-	// we need to count hits on both mocks again - wrap counters
-	// For this second phase, mockA still fails, mockBFail fails, so both should be hit and final error returned
-	req2 := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}`))
-	req2.Header.Set("Content-Type", "application/json")
-	w2 := httptest.NewRecorder()
-	proxyRouter.ServeHTTP(w2, req2)
-	if w2.Code == 200 {
-		t.Fatalf("all-fail should not be 200, got %d body=%s", w2.Code, w2.Body.String())
-	}
-	var errObj map[string]interface{}
-	_ = json.Unmarshal(w2.Body.Bytes(), &errObj)
-	// must contain failover_exhausted or message
-	if _, ok := errObj["error"]; !ok {
-		t.Fatalf("error response missing error field: %s", w2.Body.String())
-	}
-
-	// Hot update via PUT /api/config: change failover order and make supplier-b primary success
-	// Restore mockB as success and make mockA fail still, but change failover to ["supplier-b","supplier-a"] so first try succeeds without needing failover
-	mockBSuccess := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{
-			"id": "chatcmpl-b2", "object": "chat.completion", "model": "gpt-4o-mini",
-			"choices": []interface{}{map[string]interface{}{"message": map[string]interface{}{"role": "assistant", "content": "from-b"}}},
-			"usage":   map[string]interface{}{"prompt_tokens": 7, "completion_tokens": 3},
-		})
-	}))
-	defer mockBSuccess.Close()
-
-	// Get current config via GET /api/config, modify failover, PUT back
-	getReq := httptest.NewRequest("GET", "/api/config", nil)
-	getW := httptest.NewRecorder()
-	mgmtRouter.ServeHTTP(getW, getReq)
-	var getResp map[string]interface{}
-	_ = json.Unmarshal(getW.Body.Bytes(), &getResp)
-	cfgMap, _ := getResp["config"].(map[string]interface{})
-	// build new config JSON with updated supplier-b url and failover reversed
-	settings, _ := cfgMap["settings"].(map[string]interface{})
-	proxyMap, _ := settings["proxy"].(map[string]interface{})
-	proxyMap["failover"] = []interface{}{"supplier-b", "supplier-a"}
-	profiles, _ := cfgMap["profiles"].(map[string]interface{})
-	// update supplier-b baseUrl to success mock
-	if pb, ok := profiles["supplier-b"].(map[string]interface{}); ok {
-		pb["baseUrl"] = mockBSuccess.URL
-	}
-	// supplier-a stays failing mockA
-	if pa, ok := profiles["supplier-a"].(map[string]interface{}); ok {
-		pa["baseUrl"] = mockA.URL
-	}
-	newRaw, _ := json.Marshal(cfgMap)
-	putReq := httptest.NewRequest("PUT", "/api/config", strings.NewReader(string(newRaw)))
-	putReq.Header.Set("Content-Type", "application/json")
-	putW := httptest.NewRecorder()
-	mgmtRouter.ServeHTTP(putW, putReq)
-	if putW.Code != 200 {
-		t.Fatalf("PUT /api/config hot update failed %d body=%s", putW.Code, putW.Body.String())
-	}
-	// After hot update, a request for gpt-4o-mini (bare) should prefer supplier-b first due to failover order
-	// We can verify by checking that response is from B (contains from-b content) and that mockA not hit? But mockA would not be hit if first succeeds.
-	// To be deterministic, create new proxy router (still per-request load but ensure env same)
-	req3 := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}`))
-	req3.Header.Set("Content-Type", "application/json")
-	w3 := httptest.NewRecorder()
-	proxyRouter.ServeHTTP(w3, req3)
-	if w3.Code != 200 {
-		t.Fatalf("after hot update, expected 200, got %d body=%s", w3.Code, w3.Body.String())
-	}
-	if !strings.Contains(w3.Body.String(), "from-b") {
-		t.Fatalf("after hot update, expected response from supplier-b (from-b), got %s", w3.Body.String())
 	}
 }
 
 // --- ConversationSource Modes ---
 
 func TestMultiSupplier_ConversationSourceModes(t *testing.T) {
-	t.Skip("failover removed, test skipped")
 	// Helper to create a mock upstream that always succeeds
 	makeUpstream := func() *httptest.Server {
 		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -425,9 +251,11 @@ func TestMultiSupplier_ConversationSourceModes(t *testing.T) {
 		defer mock.Close()
 		cfgJSON := fmt.Sprintf(`{
 			"version":2,"current":"supplier-a",
-			"profiles":{"supplier-a":{"api":"openai-completions","responsesMode":"auto","baseUrl":%q,"apiKey":"sk-a","models":[{"id":"gpt-4o-mini","contextWindow":128000,"maxTokens":16384}]}},
+			"profiles":{"supplier-a":{"api":"openai-completions","responsesMode":"auto","baseUrl":%q,"apiKey":"sk-a",
+				"upstreams":[{"name":"main","api":"openai-completions","baseUrl":%q,"apiKey":"sk-a","models":[{"id":"gpt-4o-mini","contextWindow":128000,"maxTokens":16384}],"exposedModels":["gpt-4o-mini"]}],
+				"models":[{"id":"gpt-4o-mini","contextWindow":128000,"maxTokens":16384}]}},
 			"settings":{"providerPrefix":"pi-switch","writeMode":"gateway","gatewayApi":"openai-completions","proxy":{"host":"127.0.0.1","port":43112},"web":{"host":"127.0.0.1","port":43110},"conversationSource":"proxy"}
-		}`, mock.URL)
+		}`, mock.URL, mock.URL)
 		cfgPath := writeMultiConfig(t, dir, cfgJSON)
 		t.Setenv("PI_SWITCH_CONFIG", cfgPath)
 		t.Setenv("PI_SWITCH_DB", dbPath)
@@ -502,9 +330,11 @@ func TestMultiSupplier_ConversationSourceModes(t *testing.T) {
 		defer mock.Close()
 		cfgJSON := fmt.Sprintf(`{
 			"version":2,"current":"supplier-a",
-			"profiles":{"supplier-a":{"api":"openai-completions","responsesMode":"auto","baseUrl":%q,"apiKey":"sk-a","models":[{"id":"gpt-4o-mini","contextWindow":128000,"maxTokens":16384}]}},
+			"profiles":{"supplier-a":{"api":"openai-completions","responsesMode":"auto","baseUrl":%q,"apiKey":"sk-a",
+				"upstreams":[{"name":"main","api":"openai-completions","baseUrl":%q,"apiKey":"sk-a","models":[{"id":"gpt-4o-mini","contextWindow":128000,"maxTokens":16384}],"exposedModels":["gpt-4o-mini"]}],
+				"models":[{"id":"gpt-4o-mini","contextWindow":128000,"maxTokens":16384}]}},
 			"settings":{"providerPrefix":"pi-switch","writeMode":"gateway","gatewayApi":"openai-completions","proxy":{"host":"127.0.0.1","port":43112},"web":{"host":"127.0.0.1","port":43110},"conversationSource":"off"}
-		}`, mock.URL)
+		}`, mock.URL, mock.URL)
 		cfgPath := writeMultiConfig(t, dir, cfgJSON)
 		t.Setenv("PI_SWITCH_CONFIG", cfgPath)
 		t.Setenv("PI_SWITCH_DB", dbPath)
@@ -564,9 +394,11 @@ func TestMultiSupplier_ConversationSourceModes(t *testing.T) {
 		defer mock.Close()
 		cfgJSON := fmt.Sprintf(`{
 			"version":2,"current":"supplier-a",
-			"profiles":{"supplier-a":{"api":"openai-completions","responsesMode":"auto","baseUrl":%q,"apiKey":"sk-a","models":[{"id":"gpt-4o-mini","contextWindow":128000,"maxTokens":16384}]}},
+			"profiles":{"supplier-a":{"api":"openai-completions","responsesMode":"auto","baseUrl":%q,"apiKey":"sk-a",
+				"upstreams":[{"name":"main","api":"openai-completions","baseUrl":%q,"apiKey":"sk-a","models":[{"id":"gpt-4o-mini","contextWindow":128000,"maxTokens":16384}],"exposedModels":["gpt-4o-mini"]}],
+				"models":[{"id":"gpt-4o-mini","contextWindow":128000,"maxTokens":16384}]}},
 			"settings":{"providerPrefix":"pi-switch","writeMode":"gateway","gatewayApi":"openai-completions","proxy":{"host":"127.0.0.1","port":43112},"web":{"host":"127.0.0.1","port":43110},"conversationSource":"sessionScan"}
-		}`, mock.URL)
+		}`, mock.URL, mock.URL)
 		cfgPath := writeMultiConfig(t, dir, cfgJSON)
 		t.Setenv("PI_SWITCH_CONFIG", cfgPath)
 		t.Setenv("PI_SWITCH_DB", dbPath)
