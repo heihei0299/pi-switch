@@ -350,3 +350,41 @@ func TestApplicationRejectsInboundDependencies(t *testing.T) {
 		}
 	}
 }
+
+// The rule table is what `-rules` prints, so every entry must actually be
+// enforced. This test fails when a documented rule is not a real one.
+func TestRuleTableMatchesEnforcement(t *testing.T) {
+	const module = "example.com/mod"
+	stdlib := map[string]bool{"fmt": true}
+	for _, rule := range layerRules {
+		if rule.NonInternal {
+			continue
+		}
+		file := rule.Path + "/x.go"
+		for _, banned := range rule.Forbidden {
+			if reason := forbiddenImport(file, banned, module, stdlib); reason == "" {
+				t.Errorf("%s: Forbidden %q is not enforced", rule.Name, banned)
+			}
+		}
+		for _, banned := range rule.ForbiddenExact {
+			if reason := forbiddenImport(file, banned, module, stdlib); reason == "" {
+				t.Errorf("%s: ForbiddenExact %q is not enforced", rule.Name, banned)
+			}
+		}
+		for _, banned := range rule.ForbiddenInternal {
+			if reason := forbiddenImport(file, module+"/"+banned, module, stdlib); reason == "" {
+				t.Errorf("%s: ForbiddenInternal %q is not enforced", rule.Name, banned)
+			}
+		}
+	}
+	for _, sub := range fileRules {
+		file := sub.Dir + "/x.go"
+		for _, banned := range sub.Forbidden {
+			if reason := forbiddenImport(file, banned, module, stdlib); reason == "" {
+				if reason = forbiddenImport(file, module+"/"+banned, module, stdlib); reason == "" {
+					t.Errorf("%s: file rule %q is not enforced", sub.Dir, banned)
+				}
+			}
+		}
+	}
+}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"go/parser"
 	"go/token"
@@ -30,6 +31,8 @@ func (v violation) String() string {
 }
 
 func main() {
+	rulesFlag := flag.Bool("rules", false, "print the enforced layer rules and exit")
+	flag.Parse()
 	root, err := os.Getwd()
 	if err != nil {
 		fatal(err)
@@ -37,6 +40,10 @@ func main() {
 	module, err := modulePath(root)
 	if err != nil {
 		fatal(err)
+	}
+	if *rulesFlag {
+		printRules(module)
+		return
 	}
 	stdlib, err := standardPackages(root)
 	if err != nil {
@@ -239,73 +246,211 @@ func check(root, module string, stdlib map[string]bool) ([]violation, error) {
 	return violations, nil
 }
 
-func forbiddenImport(file, importPath, module string, stdlib map[string]bool) string {
+// layerRule is the single source of truth for a layer's import rules. The
+// checker and `go run ./internal/archcheck -rules` both read this table, so the
+// documented contract cannot drift from the enforced one.
+type layerRule struct {
+	Name string
+	// Path is the directory prefix the rule covers.
+	Path string
+	// Forbidden are import prefixes the layer may never name, matched by
+	// prefix on package boundaries.
+	Forbidden []string
+	// ForbiddenExact are import paths that are banned without matching their
+	// subpackages (`net` is banned, `net/url` is not).
+	ForbiddenExact []string
+	// Allowed are module-internal prefixes the layer may import.
+	Allowed []string
+	// AllowNonInternal permits packages outside this module (third-party and
+	// standard library) except those in Forbidden.
+	AllowNonInternal bool
+	// AllowOtherInternal permits any module-internal package not forbidden.
+	AllowOtherInternal bool
+	// ForbiddenInternal are module-internal prefixes the layer may never name.
+	ForbiddenInternal []string
+	// NonInternal marks the layer as "not part of the layer graph" (composition
+	// roots), which has no import restrictions.
+	NonInternal bool
+	// Reason is reported when a forbidden import is found; %s is the layer name.
+	Reason string
+}
+
+// fileRule narrows a layer rule to one package directory.
+type fileRule struct {
+	Dir       string
+	Forbidden []string
+	Reason    string
+}
+
+var layerRules = []layerRule{
+	{
+		Name:           "domain",
+		Path:           "internal/domain",
+		Forbidden:      []string{"os", "net/http", "net/rpc", "database/sql", "syscall", "unsafe", "plugin"},
+		ForbiddenExact: []string{"net"},
+		Allowed:        []string{"internal/domain"},
+		Reason:         "%s must not depend on infrastructure packages",
+	},
+	{
+		Name:           "usecase",
+		Path:           "internal/usecase",
+		Forbidden:      []string{"os", "net/http", "net/rpc", "database/sql", "syscall", "unsafe", "plugin"},
+		ForbiddenExact: []string{"net"},
+		Allowed:        []string{"internal/domain", "internal/usecase"},
+		Reason:         "%s must not depend on infrastructure packages",
+	},
+	{
+		Name:             "inbound",
+		Path:             "internal/adapters/inbound",
+		Allowed:          []string{"internal/domain", "internal/usecase", "internal/adapters/inbound"},
+		AllowNonInternal: true,
+		Reason:           "%s may not depend on this package",
+	},
+	{
+		Name:             "outbound",
+		Path:             "internal/adapters/outbound",
+		Allowed:          []string{"internal/domain", "internal/usecase", "internal/adapters/outbound"},
+		AllowNonInternal: true,
+		Reason:           "%s may not depend on this package",
+	},
+	{
+		Name:               "application",
+		Path:               "internal/application",
+		AllowOtherInternal: true,
+		ForbiddenInternal:  []string{"internal/server", "internal/tui", "internal/adapters/inbound"},
+		Reason:             "application must not depend on inbound entry points",
+	},
+	{
+		Name:        "bootstrap",
+		Path:        "internal/bootstrap",
+		NonInternal: true,
+	},
+}
+
+var fileRules = []fileRule{
+	{
+		Dir:       "internal/usecase/requestlog",
+		Forbidden: []string{"database/sql", "internal/store", "internal/config", "internal/server"},
+		Reason:    "requestlog usecase must not depend on concrete persistence or HTTP packages",
+	},
+}
+
+// exceptionRules are the import paths a layer may name although the table would
+// otherwise forbid them.
+var exceptionRules = []struct {
+	Dir        string
+	ImportPath string
+}{
+	{"internal/adapters/outbound/profilevalidation", "internal/profile"},
+}
+
+func layerFor(file string) (layerRule, bool) {
 	rel := filepath.ToSlash(file)
-	layer := ""
-	switch {
-	case strings.HasPrefix(rel, "internal/domain/"):
-		layer = "domain"
-	case strings.HasPrefix(rel, "internal/usecase/"):
-		layer = "usecase"
-	case strings.HasPrefix(rel, "internal/adapters/inbound/"):
-		layer = "inbound"
-	case strings.HasPrefix(rel, "internal/adapters/outbound/"):
-		layer = "outbound"
-	case strings.HasPrefix(rel, "internal/bootstrap/"):
-		layer = "bootstrap"
-	case strings.HasPrefix(rel, "internal/application/"):
-		layer = "application"
-	default:
+	for _, rule := range layerRules {
+		if strings.HasPrefix(rel, rule.Path+"/") {
+			return rule, true
+		}
+	}
+	return layerRule{}, false
+}
+
+func forbiddenImport(file, importPath, module string, stdlib map[string]bool) string {
+	rule, ok := layerFor(file)
+	if !ok || rule.NonInternal {
 		return ""
 	}
 
-	if layer == "domain" || layer == "usecase" {
-		for _, infrastructure := range []string{"os", "net/http", "net/rpc", "database/sql", "syscall", "unsafe", "plugin"} {
-			if under(importPath, infrastructure) {
-				return layer + " must not depend on infrastructure packages"
+	for _, banned := range rule.Forbidden {
+		if under(importPath, banned) {
+			return fmt.Sprintf(rule.Reason, rule.Name)
+		}
+	}
+	for _, banned := range rule.ForbiddenExact {
+		if importPath == banned {
+			return fmt.Sprintf(rule.Reason, rule.Name)
+		}
+	}
+
+	if rule.AllowOtherInternal {
+		for _, banned := range rule.ForbiddenInternal {
+			if under(importPath, module+"/"+banned) {
+				return fmt.Sprintf(rule.Reason, rule.Name)
 			}
 		}
-		if importPath == "net" {
-			return layer + " must not depend on network IO"
+		return ""
+	}
+
+	for _, sub := range fileRules {
+		if !strings.HasPrefix(filepath.ToSlash(file), sub.Dir) {
+			continue
+		}
+		for _, banned := range sub.Forbidden {
+			if under(importPath, banned) || under(importPath, module+"/"+banned) {
+				return sub.Reason
+			}
 		}
 	}
 
-	domain := module + "/internal/domain"
-	usecase := module + "/internal/usecase"
-	inbound := module + "/internal/adapters/inbound"
-	outbound := module + "/internal/adapters/outbound"
-	allowed := false
-	switch layer {
-	case "domain":
-		allowed = stdlib[importPath] || under(importPath, domain)
-	case "usecase":
-		allowed = stdlib[importPath] || under(importPath, domain) || under(importPath, usecase)
-		if under(rel, "internal/usecase/requestlog") &&
-			(importPath == "database/sql" ||
-				under(importPath, module+"/internal/store") ||
-				under(importPath, module+"/internal/config") ||
-				under(importPath, module+"/internal/server")) {
-			return "requestlog usecase must not depend on concrete persistence or HTTP packages"
-		}
-	case "inbound":
-		allowed = !under(importPath, module+"/internal") || under(importPath, domain) || under(importPath, usecase) || under(importPath, inbound)
-	case "outbound":
-		allowed = !under(importPath, module+"/internal") || under(importPath, domain) || under(importPath, usecase) || under(importPath, outbound)
-		if under(rel, "internal/adapters/outbound/profilevalidation") && under(importPath, module+"/internal/profile") {
+	allowed := stdlib[importPath]
+	for _, prefix := range rule.Allowed {
+		if under(importPath, module+"/"+prefix) {
 			allowed = true
+			break
 		}
-	case "application":
-		if under(importPath, module+"/internal/server") || under(importPath, module+"/internal/tui") || under(importPath, inbound) {
-			return "application must not depend on inbound entry points"
+	}
+	if !allowed && rule.AllowNonInternal && !under(importPath, module+"/internal") {
+		allowed = true
+	}
+	if !allowed {
+		for _, exception := range exceptionRules {
+			if strings.HasPrefix(filepath.ToSlash(file), exception.Dir) &&
+				under(importPath, module+"/"+exception.ImportPath) {
+				allowed = true
+				break
+			}
 		}
-		return ""
-	case "bootstrap":
-		return ""
 	}
 	if allowed {
 		return ""
 	}
-	return layer + " may not depend on this package"
+	return fmt.Sprintf(rule.Reason, rule.Name)
+}
+
+// printRules renders the enforced contract. Documentation points here instead of
+// restating the rules in prose.
+func printRules(module string) {
+	fmt.Printf("layer rules for %s (enforced by `go run ./internal/archcheck`)\n\n", module)
+	for _, rule := range layerRules {
+		fmt.Printf("%s:\n", rule.Name)
+		if rule.NonInternal {
+			fmt.Printf("  no import restrictions (composition root)\n\n")
+			continue
+		}
+		if len(rule.Forbidden) != 0 {
+			fmt.Printf("  never import: %s\n", strings.Join(rule.Forbidden, ", "))
+		}
+		if len(rule.ForbiddenExact) != 0 {
+			fmt.Printf("  never import (exact): %s\n", strings.Join(rule.ForbiddenExact, ", "))
+		}
+		if len(rule.ForbiddenInternal) != 0 {
+			fmt.Printf("  never import: %s\n", strings.Join(rule.ForbiddenInternal, ", "))
+		}
+		if len(rule.Allowed) != 0 {
+			fmt.Printf("  may import: %s\n", strings.Join(rule.Allowed, ", "))
+		}
+		if rule.AllowNonInternal {
+			fmt.Printf("  may import: any package outside %s/internal\n", module)
+		}
+		if rule.AllowOtherInternal {
+			fmt.Printf("  may import: any other package\n")
+		}
+	}
+	for _, sub := range fileRules {
+		fmt.Printf("%s:\n  never import: %s\n", sub.Dir, strings.Join(sub.Forbidden, ", "))
+	}
+	for _, exception := range exceptionRules {
+		fmt.Printf("exception: %s may import %s\n", exception.Dir, exception.ImportPath)
+	}
 }
 
 func under(importPath, prefix string) bool {
