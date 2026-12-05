@@ -27,6 +27,12 @@ type nativeUsageRow struct {
 	tokens           *int64
 	cacheRate        string
 	cost             *float64
+	// key identifies the row among the page's rows, and text is the line the
+	// list shows for it. Both are filled once per load: the list asks for the
+	// text again on every frame it redraws, and two requests may share every
+	// fact a key could be built from.
+	key  string
+	text string
 }
 type nativeStatsPage struct {
 	requestPage    int
@@ -302,6 +308,7 @@ func loadNativeStatsContext(ctx context.Context, requestPage, conversationPage, 
 			}
 		}
 	}
+	assignNativeUsageRows(loaded.rows)
 	return loaded, nil
 }
 func writeNativeStatsExport(path, format string, service analytics.Service) error {
@@ -346,6 +353,32 @@ func nativeRecentRequestText(row nativeUsageRow) string {
 	return fmt.Sprintf("%s · %s · %s · input: %s · output: %s · cached: %s · reasoning: %s · cache rate: %s · total: %s · cost: %s",
 		row.timestamp, row.name, row.status, nativeTokenText(row.promptTokens), nativeTokenText(row.completionTokens),
 		nativeTokenText(row.cachedTokens), nativeTokenText(row.reasoningTokens), cacheRate, nativeTokenText(row.tokens), nativeCostText(row.cost))
+}
+
+// nativeUsageLine is the line a request row shows. load fills it once; a row
+// built without load still renders its own facts rather than a blank line.
+func nativeUsageLine(row nativeUsageRow) string {
+	if row.text != "" {
+		return row.text
+	}
+	return nativeRecentRequestText(row)
+}
+
+// assignNativeUsageRows gives every loaded request row the identity and the
+// text the list shows. The page can hold the same provider, model, timestamp
+// and status twice, so the key ends with the row's occurrence among the rows
+// that share them: the list requires unique keys, and a repeated key makes it
+// rebuild a row it meant to keep. The text is read from the row, so a redraw
+// formats each line once instead of once for the list's label and again for
+// the row itself.
+func assignNativeUsageRows(rows []nativeUsageRow) {
+	seen := make(map[string]int, len(rows))
+	for i := range rows {
+		base := rows[i].name + "\x00" + rows[i].timestamp + "\x00" + rows[i].status
+		rows[i].key = fmt.Sprintf("%s\x00%d", base, seen[base])
+		seen[base]++
+		rows[i].text = nativeRecentRequestText(rows[i])
+	}
 }
 func nativeTokenDimension(value int64) string {
 	if value == 0 {
@@ -496,11 +529,16 @@ func (a *nativeStatsState) section(c *ui.Context, sessions *nativeSessionsState)
 		if a.selectedUsage < 0 || a.selectedUsage >= len(a.stats.rows) {
 			a.selectedUsage = 0
 		}
-		a.usageList.Key = func(i int) any { return a.stats.rows[i].name }
-		a.usageList.Label = func(i int) string { return nativeRecentRequestText(a.stats.rows[i]) }
+		a.usageList.Key = func(i int) any {
+			if key := a.stats.rows[i].key; key != "" {
+				return key
+			}
+			return i
+		}
+		a.usageList.Label = func(i int) string { return nativeUsageLine(a.stats.rows[i]) }
 		a.usageList.Selected = &a.selectedUsage
 		ui.List(c, &a.usageList, len(a.stats.rows), func(i int) {
-			ui.Text(c, nativeRecentRequestText(a.stats.rows[i])).Padding(6, 8)
+			ui.Text(c, nativeUsageLine(a.stats.rows[i])).Padding(6, 8)
 		}).Label("Recent requests").Height(180)
 	}
 	return true

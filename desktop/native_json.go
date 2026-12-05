@@ -26,6 +26,26 @@ type nativeJSONState struct {
 	jsonPublishConfirm  bool
 	publishGatewayDraft func(string)
 	composing           bool
+	// jsonSyntaxDraft is the draft the cached highlight range was measured
+	// from: a frame that only redraws (a caret blink, a scroll, a hover)
+	// reuses the range instead of parsing the whole draft again.
+	jsonSyntaxDraft string
+	jsonSyntaxStart int
+	jsonSyntaxEnd   int
+	jsonSyntaxOK    bool
+}
+
+// syntaxRange returns the invalid draft's highlighted line range and parses
+// the draft only when it changed since the last call. It reports recomputed so
+// a caller can tell a cached read from a fresh parse; the editor draws the
+// range either way.
+func (a *nativeJSONState) syntaxRange() (start, end int, ok, recomputed bool) {
+	if a.jsonSyntaxDraft != a.jsonDraft {
+		a.jsonSyntaxDraft = a.jsonDraft
+		a.jsonSyntaxStart, a.jsonSyntaxEnd, a.jsonSyntaxOK = nativeJSONSyntaxLineRange(a.jsonDraft)
+		return a.jsonSyntaxStart, a.jsonSyntaxEnd, a.jsonSyntaxOK, true
+	}
+	return a.jsonSyntaxStart, a.jsonSyntaxEnd, a.jsonSyntaxOK, false
 }
 
 func loadNativeGatewayDraft() (string, error) {
@@ -124,7 +144,7 @@ func (a *nativeJSONState) editor(c *ui.Context, gatewayState *nativeGatewayState
 		a.invalidateJSONDraftValidation()
 	}
 	if strings.HasPrefix(a.jsonStatus, "Invalid JSON at") {
-		if start, end, ok := nativeJSONSyntaxLineRange(a.jsonDraft); ok {
+		if start, end, ok, _ := a.syntaxRange(); ok {
 			editor.TextRanges(ui.TextRange{Start: start, End: end, Color: c.Theme().Danger})
 		}
 	}

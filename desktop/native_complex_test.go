@@ -1112,3 +1112,64 @@ func TestNativeStatsExportButtonsAndAtomicFileWrite(t *testing.T) {
 		t.Fatalf("failed export changed previous file: %q err=%v", afterFailure, err)
 	}
 }
+
+// A page can hold the same provider, model, timestamp and status twice, so the
+// list's Key cannot be the request text: the list drops or rebuilds rows whose
+// keys repeat. The text is measured once per load, which is what a redraw
+// reads.
+func TestNativeUsageRowsGetUniqueKeysAndLoadedText(t *testing.T) {
+	row := func(timestamp, status string) nativeUsageRow {
+		return nativeUsageRow{name: "supplier / model-a", timestamp: timestamp, status: status}
+	}
+	rows := []nativeUsageRow{
+		row("2026-10-08T12:00:00Z", "ok"),
+		row("2026-10-08T12:00:00Z", "ok"),
+		row("2026-10-08T12:00:01Z", "ok"),
+	}
+	assignNativeUsageRows(rows)
+	keys := make(map[string]bool, len(rows))
+	for i, r := range rows {
+		if r.key == "" {
+			t.Fatalf("row %d has no key", i)
+		}
+		if keys[r.key] {
+			t.Fatalf("row %d repeats key %q", i, r.key)
+		}
+		keys[r.key] = true
+		if r.text != nativeRecentRequestText(r) {
+			t.Fatalf("row %d text = %q, want the rendered line", i, r.text)
+		}
+	}
+	// The row keeps its identity when the same page is loaded again.
+	reloaded := []nativeUsageRow{
+		row("2026-10-08T12:00:00Z", "ok"),
+		row("2026-10-08T12:00:00Z", "ok"),
+	}
+	assignNativeUsageRows(reloaded)
+	if reloaded[0].key != rows[0].key || reloaded[1].key != rows[1].key {
+		t.Fatalf("reloaded keys = %q/%q, want %q/%q", reloaded[0].key, reloaded[1].key, rows[0].key, rows[1].key)
+	}
+}
+
+// The editor draws the invalid line on every frame it shows an invalid draft.
+// Measuring the draft again each time parses the whole document on a caret
+// blink; the measured range is reused until the draft itself changes.
+func TestNativeJSONSyntaxRangeIsMeasuredOncePerDraft(t *testing.T) {
+	state := nativeJSONState{jsonDraft: "{\"label\":\"你\",\n  \"x\": }"}
+	start, end, ok, recomputed := state.syntaxRange()
+	if !ok || !recomputed {
+		t.Fatalf("first measurement = %d/%d ok=%v recomputed=%v", start, end, ok, recomputed)
+	}
+	cachedStart, cachedEnd, cachedOK, cachedRecomputed := state.syntaxRange()
+	if cachedRecomputed {
+		t.Fatal("unchanged draft was measured again")
+	}
+	if cachedStart != start || cachedEnd != end || cachedOK != ok {
+		t.Fatalf("cached range = %d/%d ok=%v, want %d/%d ok=%v", cachedStart, cachedEnd, cachedOK, start, end, ok)
+	}
+	state.jsonDraft = `{"label":"你"}`
+	_, _, validOK, validRecomputed := state.syntaxRange()
+	if !validRecomputed || validOK {
+		t.Fatalf("changed draft = ok=%v recomputed=%v, want a fresh parse of a valid draft", validOK, validRecomputed)
+	}
+}
