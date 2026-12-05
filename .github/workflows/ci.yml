@@ -38,6 +38,9 @@ jobs:
       - name: Check architecture dependencies (root + desktop modules)
         run: go run ./internal/archcheck
 
+      - name: Check agent-facing text
+        run: go run ./internal/doccheck
+
       - name: Vet Go
         run: go vet ./...
 

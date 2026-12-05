@@ -17,7 +17,8 @@
     "build:all": "bash tool/build-all.sh",
     "build:go:current": "bash tool/build-go.sh bin/pi-switch-$(go env GOOS)-$(go env GOARCH)",
     "doctor": "node ./bin/pi-switch.js doctor",
-    "test": "go test -p 1 -parallel 2 ./..."
+    "test": "go test -p 1 -parallel 2 ./...",
+    "check": "go run ./internal/archcheck && go run ./internal/doccheck && go vet ./... && go test ./... && node --test tool/"
   },
   "keywords": [
     "pi",
