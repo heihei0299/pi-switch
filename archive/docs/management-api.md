@@ -1,13 +1,76 @@
 # Management API
 
-`pi-switch webui start|status|stop` is retained as a CLI compatibility name; it manages the HTTP API and does not launch a browser UI. `GET /` returns an HTTP 410 retirement notice, `GET /healthz` is available for probes, and management endpoints remain under `/api/*`.
+`pi-switch webui start|status|stop` is the historical CLI name for the HTTP management API. It does not launch a browser UI. `GET /` returns HTTP 410 with the retirement notice:
 
-> 历史文档（归档快照）：以下描述记录归档当时的行为，绑定与鉴权以当前 [README](../../README.md) 为准。Historical snapshot; the current README wins.
+```text
+The pi-switch WebUI has been retired. The management API remains available under /api/.
+```
 
-The API takes its bind host and port from the `webui start` flags (`--host`, `--port`), defaulting to `127.0.0.1:43110` when neither is passed. `settings.web` does not drive the bind: no code path reads it to open the listener, and the address the process actually uses is never written back to the config file — the management overview only echoes `settings.web` as `webAddress`. Loopback binds are unauthenticated for local use. A non-loopback bind requires HTTP Basic authentication with username `admin`; the password is read from the mode-0600 password file at `~/.pi-switch/webui_password` (overridable with `PI_SWITCH_WEBUI_PASSWORD_FILE`) and falls back to `PI_SWITCH_WEBUI_PASSWORD`. Use `--generate-password` to create a password when starting an exposed listener. Startup refuses an exposed listener without a password.
+Management endpoints live under `/api/*`; health probes are available at `/healthz` and `/health` and return `{"status":"ok"}`. Unknown routes return HTTP 404 with a JSON error, including paths that old clients might expect as aliases. For inference routes and protocol conversion, see the [proxy protocol table](../../README.md#proxy-protocols).
 
-> 归档原文（保留可追溯）："The API reads its bind host and port from `settings.web` (default `127.0.0.1:43110`)." 该句与实际行为不符，已按 `cmd/pi-switch/main.go`（`parseHostPort`）与 `internal/server/server.go`（绑定地址只经 CLI flag 传入）修正。
+## Listener
 
-## Security
+- `pi-switch webui start` binds `127.0.0.1:43110` by default. `--host` and `--port` override the bind address; `--daemon` starts a managed background process.
+- The listener reads its bind address only from the command flags. `settings.web` in the configuration does not control it, and the actual bind address is not written back to the configuration.
+- `pi-switch webui stop` stops the managed background process. Managed daemon stop verifies process identity through a Linux pidfd and fails closed when pidfd signaling is unavailable.
+- The Proxy is a separate listener. `pi-switch proxy start` uses `settings.proxy.host` and `settings.proxy.port`, falling back to `127.0.0.1:43112`; explicit flags win, and `--daemon` uses the same address.
+- Proxy request bodies are capped at 32 MiB (`33554432` bytes) by default. `PI_SWITCH_MAX_BODY_BYTES` overrides the cap with a positive integer; invalid or non-positive values fall back to the default.
 
-Keep the API on loopback unless remote access is required. For remote access, use a TLS reverse proxy and a strong password; Basic authentication alone does not encrypt traffic. Health probes remain unauthenticated, while management routes require authentication on non-loopback binds.
+## Authentication
+
+The management API and Proxy share one credential.
+
+Configuration precedence when a listener starts:
+
+1. `--generate-password` generates a random credential, writes it to the credential file with mode `0600`, and prints it.
+2. The credential file `~/.pi-switch/webui_password`. Set `PI_SWITCH_WEBUI_PASSWORD_FILE` to use another path.
+3. The environment variable `PI_SWITCH_WEBUI_PASSWORD`.
+
+The enforcement rule is the same for `/api/*` and `/v1/*`:
+
+- With no credential, loopback listeners (`127.0.0.1`, `localhost`, or `::1`) serve without authentication. Binding a non-loopback address without a credential is refused at startup.
+- With a credential configured, every listener — including loopback — requires HTTP Basic authentication on `/api/*` and `/v1/*`. The username is fixed to `admin`; the password is the shared credential. A Bearer token is rejected.
+- A rejected request returns HTTP 401 with `WWW-Authenticate: Basic realm="pi-switch"`. Management errors use `{"error":"..."}`; inference errors use the OpenAI error object `{"error":{"message":"...","type":"..."}}`.
+- `/healthz`, `/health`, and the management API's `GET /` retirement response are outside the guarded `/api` and `/v1` prefixes and remain reachable without authentication.
+
+Example authenticated management request:
+
+```bash
+curl -fsS -u "admin:<password>" http://127.0.0.1:43110/api/state
+```
+
+HTTP Basic only encodes the credential. Keep both listeners on loopback, or place them behind a TLS reverse proxy. Anyone with the shared credential can manage profiles and send inference requests. The Pi provider entries generated by `gateway publish` use the fixed placeholder API key `pi-switch-proxy` and therefore cannot authenticate to a credential-protected Proxy; use an unguarded loopback Proxy for those entries or a client that can send HTTP Basic.
+
+Management responses are not redacted: `GET /api/state`, `GET /api/profiles`, and `GET /api/config` can return stored provider credentials. Treat unguarded loopback access to `/api/*` as access to those credentials.
+
+## Main routes
+
+All routes below are under the `/api` prefix. Write requests use JSON bodies unless noted.
+
+| Area | Routes |
+| --- | --- |
+| State and configuration | `GET /state`, `GET/PUT /config`, `GET /config/validate`, `GET/POST /validate`, `GET/PUT /settings`, `GET /buildInfo` |
+| Profiles and channels | `GET/POST /profiles`, `GET/PUT/DELETE /profiles/:name`, `POST /profiles/:name/duplicate`, `POST /profiles/:name/test`, `POST /profiles/:name/fetch-models`, `PUT /profiles/:name/models`, `PUT /profiles/:name/expose`, `PUT /profiles/:name/spoof`, `GET /profiles/:name/credits` |
+| Gateway | `GET /models/gateway`, `GET/POST /models/gateway/preview`, `PUT /models/gateway`, `POST/PUT /gateway/publish`, `GET /gateway/health` |
+| Requests and sessions | `GET /stats`, `GET /stats/conversations`, `GET /stats/conversations/:id/requests`, `GET /logs/export` (alias `/export`) |
+| Proxy control | `GET /proxy/status`, `POST /proxy/start`, `POST /proxy/stop` |
+| Packages and presets | `GET/POST /packages`, `POST /packages/import`, `GET /packages/:id`, `POST /packages/:id/toggle`, `DELETE /packages/*id`, `GET /presets`, `GET /presets/:id` |
+| Diagnostics and integrations | `GET /doctor`, `GET /webui/info` (`{"authRequired": bool}`), `GET /ccswitch/providers`, `GET /dumps` |
+
+`GET /logs/export` accepts `format=json` (default) or `format=csv` and returns a download. `POST /gateway/publish` and `PUT /gateway/publish` write the proposed Pi provider entries only after validation; preview routes do not write `models.json`. Gateway publication manages the generated `pi-switch-chat` and `pi-switch-res` entries and preserves unrelated providers.
+
+`GET /dumps` lists parsed response-dump files from `~/.pi-switch/400-dump` for diagnostics.
+
+## Unimplemented or retired operations
+
+Endpoints that have no implementation return HTTP 501 with a management error message rather than a success-shaped response:
+
+- `POST /config/export`, `POST /config/import`, and `POST /config/restore`.
+- `GET /backups`.
+- `POST /ccswitch/import`.
+- `POST /init`.
+- `POST /proxy/start` when no daemon, host, or port is requested; it cannot start an in-process listener. Pass `daemon: true` or an explicit host/port to start the managed daemon.
+
+`PUT /proxy/failover` is retired and returns HTTP 410.
+
+`POST /gateway/start` is a legacy placeholder: it returns HTTP 200 with `{"running":true,"mode":"logical-isolation","gateway_id":"pi-switch"}` and does not start a listener or publish models. Use `pi-switch proxy start` and `pi-switch gateway publish` instead.

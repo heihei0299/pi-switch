@@ -1,87 +1,144 @@
 # pi-switch 基本功能测试手册
 
-> 覆盖供应商、Gateway、请求统计、CLI/API 与独立 Proxy。Desktop 图形界面是 MyGo Native；本项目不再提供浏览器 WebUI。历史命令 `pi-switch webui` 只用于启动管理 API，`GET /` 返回退役提示，管理端点仍在 `/api/*`。
->
-> 涉及真实上游时，只使用可撤销的测试凭据和隔离配置；不要把凭据写进文档、截图或 bug 报告。单步结构：操作 → 断言 → 异常记录。
+本手册覆盖供应商配置、Gateway 发布、请求统计、CLI/管理 API 与独立 Proxy。管理 API 的历史命令名是 `webui`；它不再提供浏览器界面，`GET /` 返回 HTTP 410。可选的桌面客户端是 `desktop/` 下的 MyGo Native 测试构建。
 
-## 0. 前置准备
+只使用隔离目录和可撤销的测试凭据或受控上游。不要把凭据写入文档、截图或 bug 报告。
 
-1. 在临时目录准备隔离配置、数据库、Gateway 文件与 daemon 状态：
-   ```bash
-   export PI_SWITCH_TEST_DIR="$(mktemp -d)"
-   export PI_SWITCH_CONFIG="$PI_SWITCH_TEST_DIR/config.json"
-   export PI_SWITCH_CONFIG_DIR="$PI_SWITCH_TEST_DIR"
-   export PI_SWITCH_DB="$PI_SWITCH_TEST_DIR/requests.db"
-   export PI_SWITCH_MODELS="$PI_SWITCH_TEST_DIR/models.json"
-   ```
-   `PI_SWITCH_CONFIG_DIR` 只决定 PID/log 目录；配置文件路径由 `PI_SWITCH_CONFIG` 决定。启动服务前设置好所有变量，确保 daemon 子进程继承隔离环境。
-2. 启动管理 API（不会打开浏览器）：
-   ```bash
-   pi-switch webui start --daemon
-   pi-switch webui status
-   curl -fsS http://127.0.0.1:43110/healthz
-   ```
-3. 调用 `GET /api/state` 确认测试配置为空；记录 `GET /api/stats` 和 Gateway preview 基线。
-4. 如同时验证 Native UI，启动本次构建的 Desktop，使用 `Providers`、`Gateway`、`JSON Editor`、`Stats & Sessions`、`Backups` 等原生页面。关闭 GUI 不会停止独立 Proxy。
-
-## 1. 供应商：添加并测试连接
-
-操作可通过 Native `Providers` 页面或管理 API 完成，例如 `POST /api/profiles` 和 `POST /api/profiles/:name/test`。使用 `manual-test-<日期>` 作为测试名。
+## 0. 隔离环境
 
 ```bash
-pi-switch provider list
-pi-switch provider show manual-test-<日期>
+TEST_ROOT=$(mktemp -d /tmp/pi-switch-manual.XXXXXX) || exit 1
+export HOME="$TEST_ROOT/home"
+export XDG_CONFIG_HOME="$TEST_ROOT/xdg"
+export PI_SWITCH_CONFIG_DIR="$TEST_ROOT/state"
+export PI_SWITCH_CONFIG="$TEST_ROOT/config.json"
+export PI_SWITCH_DB="$TEST_ROOT/requests.db"
+export PI_SWITCH_MODELS="$TEST_ROOT/models.json"
+export PI_AGENT_ROOT="$TEST_ROOT/agent"
+mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$PI_SWITCH_CONFIG_DIR" "$PI_AGENT_ROOT"
+unset PI_SWITCH_WEBUI_PASSWORD PI_SWITCH_WEBUI_PASSWORD_FILE PI_AGENT_SETTINGS PI_CODING_AGENT_DIR
+```
+
+保留同一组变量用于 CLI、管理 API、Proxy 和桌面客户端；daemon 子进程会继承它们。
+
+准备一个不属于 pi-switch 的 provider，用来检查 Gateway 不会覆盖无关条目：
+
+```bash
+cat >"$PI_SWITCH_MODELS" <<'JSON'
+{"providers":{"manual-external":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9/v1","apiKey":"fixture","models":[{"id":"external"}]}}}
+JSON
+cp "$PI_SWITCH_MODELS" "$TEST_ROOT/models-before.json"
+```
+
+## 1. 管理 API 与基线
+
+```bash
+pi-switch webui start --daemon
+pi-switch webui status
+curl -fsS http://127.0.0.1:43110/healthz
+curl -fsS http://127.0.0.1:43110/api/state
 ```
 
 断言：
 
-- 测试 profile 出现在 Native UI、API 与 CLI 读结果中。
-- 测试连接成功；失败时返回可诊断信息。
-- 凭据不得在 CLI 输出、API 响应、日志或截图中明文出现。
+- `/healthz` 返回 `{"status":"ok"}`。
+- `GET /api/state` 可访问，隔离配置中没有测试供应商。
+- `GET /` 返回 HTTP 410；管理端点只在 `/api/*` 下。
+- 记录基线的 `GET /api/stats` 与 `pi-switch gateway preview` 输出。
 
-## 2. 模型与 Gateway 发布
+## 2. 供应商与模型
 
-1. 使用 Native `Providers` 页面或 `POST /api/profiles/:name/fetch-models` 获取模型，并用 profile models API 保存选定模型。
-2. 显式 expose 测试模型（Native UI 或 `PUT /api/profiles/:name/expose`）。未 expose 的模型不应进入 Gateway。
-3. 在 Native `Gateway` 页面或 `GET /api/models/gateway/preview` 检查 current/proposed 与 pending 变化。
-4. 仅在确认后发布（Native UI 或 `PUT /api/models/gateway`），再检查隔离的 `models.json`。
-5. 取消 expose 后重复预览与显式发布，确认模型从 Gateway 移除。
+设置测试上游参数后创建供应商：
+
+```bash
+export UPSTREAM_URL='https://api.example.com/v1'
+export UPSTREAM_KEY='replace-with-a-test-key'
+
+pi-switch provider add manual-demo \
+  --base-url "$UPSTREAM_URL" \
+  --api openai-completions \
+  --api-key "$UPSTREAM_KEY" \
+  --models demo-model
+
+pi-switch provider list
+pi-switch provider show manual-demo
+pi-switch provider test manual-demo
+```
+
+如上游提供 `/models`，可执行 `pi-switch provider fetch-models manual-demo --channel main`；该命令会补充并保存渠道模型目录。然后暴露一个模型：
+
+```bash
+pi-switch provider expose manual-demo demo-model --channel main
+```
 
 断言：
 
-- 预览、取消、冲突或失败不修改 `models.json`；只有显式发布才写入。
-- 第三方 provider 保留，测试变更不包含无关 provider。
-- `/v1/models` 与请求路由反映发布后的 Gateway 状态。
+- provider 出现在 CLI 输出和管理 API 的 profile 列表中。
+- 凭据不会以明文出现在 `pi-switch config show`、日志或截图中。
+- `provider expose` 后该模型出现在 `/api/profiles/manual-demo` 与 Gateway 预览中。
+- 在同一隔离目录下，`provider fetch-models` 只在显式传入 `--channel` 时写回配置。
 
-## 3. 请求与统计
+## 3. Gateway 预览与发布
 
-1. 记录 `GET /api/stats` 的 `totalRequests` 基线；Native UI 对应页面为 `Stats & Sessions`。
-2. 使用带测试模型的请求经 Proxy 发送一条非流式请求：
-   ```bash
-   curl -sS http://127.0.0.1:43112/v1/chat/completions \
-     -H 'Content-Type: application/json' \
-     -d '{"model":"manual-test-<日期>/<channel>/<model>","messages":[{"role":"user","content":"ping"}],"stream":false,"max_tokens":16}'
-   ```
-3. 再次调用 `GET /api/stats`，并在 Native `Stats & Sessions` 查看最近请求。
+```bash
+pi-switch gateway preview
+cmp "$PI_SWITCH_MODELS" "$TEST_ROOT/models-before.json"
+pi-switch gateway publish
+grep -q 'manual-external' "$PI_SWITCH_MODELS"
+grep -q 'pi-switch' "$PI_SWITCH_MODELS"
+```
 
 断言：
 
-- 成功记录后 `totalRequests` 增加一条；provider/model 归属正确。
-- usage 或价格未知时保持 unknown，不得伪造为零。
-- Proxy 健康状态、HTTP 响应和请求历史一致。
+- 预览前后 `models.json` 字节不变。
+- 只有显式 `gateway publish` 才写入 Pi provider 注册表。
+- 生成的 `pi-switch-chat` 或 `pi-switch-res` 条目包含暴露模型，原有 `manual-external` 条目保留。
+- 预览、取消或失败不会修改 `models.json`；同一模型 ID 在多个渠道暴露时发布被拒绝。
 
-## 4. 清理
+## 4. Proxy 与请求统计
 
-1. 删除隔离 profile（Native UI 或 `DELETE /api/profiles/:name`）。
-2. 将 Gateway 恢复到测试前状态并确认 `models.json` 无测试条目。
-3. 停止本次启动的测试 Proxy/API；只停止本次隔离目录中身份可核验的进程。
-4. 确认保留数据或日志不含测试凭据后，再清理本次创建的临时目录。
+```bash
+pi-switch proxy start --daemon
+curl -fsS http://127.0.0.1:43112/healthz
 
-## 5. Bug 报告字段
+curl -sS http://127.0.0.1:43112/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"demo-model","messages":[{"role":"user","content":"ping"}],"max_tokens":16}'
+```
+
+再次调用 `GET /api/stats`，并在 TUI 或 Native 的 Usage & Sessions 页面查看请求。
+
+断言：
+
+- Proxy 健康检查通过，按已暴露模型 ID 能路由到测试上游。
+- 请求记录成功写入隔离的 `requests.db`，`GET /api/stats` 的计数增加。
+- 上游传来的 usage 被记录；未知 usage 或价格保持 unknown，不伪造为零。
+- `GET /v1/models` 只列出已暴露模型。
+
+## 5. 清理
+
+```bash
+pi-switch provider delete manual-demo
+pi-switch gateway publish
+grep -q 'manual-external' "$PI_SWITCH_MODELS"
+! grep -q 'demo-model' "$PI_SWITCH_MODELS"
+
+pi-switch proxy stop
+pi-switch webui stop
+rm -rf -- "${TEST_ROOT:?}"
+```
+
+仅停止本次隔离环境中身份可核验的进程；不要停止其他实例。删除临时目录前确认其中不含仍需保留的现场数据。
+
+## 6. Native Desktop（可选）
+
+若本轮需要检查 Native Client，请按 [desktop/README.md](../../desktop/README.md) 构建，并使用同一组隔离变量启动。窗口关闭或 Desktop 退出不会停止独立 Proxy；验证结束后显式执行 `pi-switch proxy stop`。
+
+## 7. Bug 报告字段
 
 ```text
 标题：[manual-test] 一句话现象
-环境：版本 / 系统 / Native Desktop、CLI/API、Proxy 的构建信息
+环境：版本 / 系统 / Native Desktop、CLI/API、Proxy 的 build-info
 复现步骤：精确到页面、API 路径或命令与参数；凭据脱敏
 预期：…
 实际：…（HTTP 状态/错误原文/时间）

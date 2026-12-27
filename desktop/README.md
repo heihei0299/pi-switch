@@ -1,62 +1,65 @@
-# MyGo desktop shell — test distribution only
+# pi-switch Desktop (MyGo Native, test distribution)
 
-This is still the isolated app `com.heihei0299.piswitch.mygo-spike`, not a public desktop release. Current CI build targets are Linux amd64 and arm64; Windows and macOS desktop builds are not supported. This target list is not a Linux-distribution support promise. The MyGo Native window is the only Desktop UI and combines the standard management pages with Gateway, JSON Editor, Stats/Sessions, and Packages. The old Desktop WebView and its protocol have been removed; `--web` now fails with a migration message. Functional and real-GUI acceptance gates remain separate from this code change. CI artifacts are uploaded only as short-lived GitHub Actions artifacts and are never published to npm or a GitHub Release.
+`desktop/` builds the Linux-only MyGo Native desktop client (`com.heihei0299.piswitch.mygo-spike`, executable `pi-switch-mygo-spike`). It is a test distribution: desktop builds are uploaded only as GitHub Actions artifacts and are not published to npm or as a GitHub Release. The npm package and CLI remain separate products.
 
-The desktop package embeds a platform-matched `pi-switch` CLI resource. The app reuses the existing daemon service; closing its windows does not stop Proxy. Linux GTK 3 and WebKitGTK are required. A tray needs libayatana-appindicator3, which the generated deb and rpm packages declare, and a StatusNotifier host such as waybar, Noctalia, or a GNOME extension; the tray icon is embedded in the binary, so no icon file has to sit beside it. Without the library the app reports it and closing the window quits, while F10 or Alt opens the File menu in the open window. No global show shortcut is registered, and the app cannot tell when a host silently shows no icon. New CLI/npm versions support Linux amd64 and arm64 only; macOS and Windows are retired for new versions.
+## Window and tray behavior
 
-No automatic-update channel is configured. Linux tarball install/reinstall/uninstall and an isolated 0.1.0→0.1.1 replacement with sentinel-data preservation were tested in temporary homes. On branch pushes, Ubuntu 24.04 amd64 and native arm64 Desktop CI dynamically selects the parent of the latest production Go source commit (no fixed historical SHA), builds that rollback package and the current package, then verifies install→upgrade→downgrade restores the older executable SHA-256; isolated config/models/session sentinels remain unchanged, and a valid SQLite requests.db row (`sentinel`, 100/20) passes `PRAGMA integrity_check`, and config/models/SQLite/session files remain `0600` through the package lifecycle (run `38168886741`). Run `38168886741` selected `fedf99e`, whose production code differs from the current build in `desktop/native_complex.go` and `desktop/shell.go`. The downgraded Native app also displayed a window under isolated Xvfb on arm64; this is a startup smoke, not formal GUI acceptance or verification of old Stats interactions. The earlier synthetic marker-file transaction remains historical package-manager coverage. The current packaged Native window also launches under Xvfb. The archive smoke does not execute the app. Isolated CLI smoke also covers v1 config, old SQLite request-table, and legacy log compatibility without touching user data; real-user migration remains unverified. Formal Wayland GUI and app/daemon lifecycle remain unverified. New CLI/npm packages contain only Linux amd64 and arm64 binaries; historical release artifacts are unchanged.
+The MyGo Native window is the only Desktop UI. The retired `--web` option exits with `--web is no longer supported; Desktop always uses the Native GUI`. `--version` prints the embedded native build identity and exits without starting the GUI.
+
+The main pages are Overview, Providers, Gateway, Usage & Sessions, and Maintenance; Maintenance groups Settings, Advanced JSON, Backups, Packages, and Doctor. The application has no automatic update channel.
+
+Linux runtime requirements are GTK 3 for MyGo Native windows. This app shows no web view and does not load WebKitGTK, although the generated Linux packages still declare WebKitGTK as a dependency because `desktop/mygo.json` does not set `linux.webview` to `false`. Tray support additionally requires `libayatana-appindicator3-1` and a StatusNotifier host; the generated Linux packages declare the library, and the tray icon is embedded in the binary.
+
+- The tray menu shows Proxy status plus Show, Refresh Proxy Status, Start Proxy, Stop Proxy, and Quit.
+- Closing the window hides it when a tray exists. Without a tray, closing the window quits.
+- `--start-minimized` hides the initial window only when a working tray exists; otherwise the window stays visible.
+- Without a tray, F10 or Alt opens the File menu while the window is open. No global show shortcut is registered.
+- A second invocation is forwarded to the running instance and asks it to show the window.
+
+The packaged app embeds a platform-matched `pi-switch` CLI resource and controls the same daemon service the CLI uses. Closing the window, quitting Desktop, or letting Desktop exit does not stop the Proxy. Stop the Proxy explicitly from the app or with `pi-switch proxy stop`.
 
 ## Build
 
-The [Desktop CI workflow](../.github/workflows/desktop.yml) builds Linux amd64 and arm64 test targets from a clean checkout. It bundles the matching CLI and retains outputs as Actions artifacts for seven days; it does not publish them.
+The desktop module pins Go 1.27.4 and MyGo v0.11.1 in `desktop/go.mod`; it does not require a separate desktop npm or Bun toolchain and does not build a web frontend.
 
-Run MyGo from `desktop`; the Go module pins the MyGo CLI version, so no desktop npm/Bun toolchain is needed:
+Build a matching CLI resource for packaging and then build the desktop artifacts:
 
 ```bash
+GOOS=linux GOARCH="$(go env GOARCH)" bash tool/build-go.sh desktop/resources/pi-switch
 go -C desktop run -mod=readonly github.com/egoist/mygo/cmd/mygo build -skip-notarize
 ```
 
-The Desktop binary uses MyGo Native widgets and does not load the React WebUI. MyGo writes only `desktop/build` (plus its normal temporary build files), not `desktop/dist`. Build in a disposable worktree if generated outputs must be isolated.
+MyGo writes build outputs under `desktop/build`. Build Linux amd64 and arm64 targets on matching hosts; Windows and macOS desktop builds are not supported. Desktop CI (`.github/workflows/desktop.yml`) builds these two Linux test targets and keeps the resulting packages as Actions artifacts.
 
-For development without touching real data, use a CLI from this checkout and fresh temporary paths. Keep the same isolated environment for both the desktop app and CLI invocation:
-
-```bash
-data_dir=$(mktemp -d /tmp/pi-switch-mygo.XXXXXX)
-mkdir -p "$data_dir/config" "$data_dir/xdg"
-PI_SWITCH_CLI_PATH=/path/to/pi-switch \
-PI_SWITCH_CONFIG_DIR="$data_dir/config" \
-PI_SWITCH_CONFIG="$data_dir/config/config.json" \
-PI_SWITCH_DB="$data_dir/config/requests.db" \
-PI_SWITCH_MODELS="$data_dir/models.json" \
-XDG_CONFIG_HOME="$data_dir/xdg" \
-go -C desktop run -mod=readonly github.com/egoist/mygo/cmd/mygo dev
-```
-
-Do not point test builds at real user paths. Desktop CI run `38151349388` passed on commit `79f994e`: linux-amd64 and linux-arm64 packages built, and the archive-level install/reinstall/uninstall smoke passed for both architectures in isolated homes. The smoke does not run either packaged binary. A separate Ubuntu 24.04 Xvfb/Openbox smoke confirmed window visibility and basic Tab input only; current CI also verifies both current and downgraded Native packages appear under Xvfb on native arm64 (run `38168886741`). Debian lifecycle and rollback to a dynamically selected, source-different executable pass on both architectures, with an isolated SQLite sentinel row integrity-checked throughout. Old GUI interaction parity and actual user-data migration remain unverified. Isolated runtime smoke covers legacy v1 config, old SQLite schema, and legacy request-log import; real-user migration remains unverified. Formal Arch+niri/Wayland, real IME/high-DPI, tray, and managed-Proxy GUI lifecycle remain unverified.
-
-## Native-only Desktop
-
-Desktop always creates a MyGo widget window; it does not register a management protocol or create a React WebView. The retired `--web` option exits with an error. Exit any previous desktop instance normally first: a second invocation is forwarded to the existing process. File/tray show, second-instance activation, and hide/quit operate on that one primary window. `--start-minimized` still requires a working tray; without one, the window stays visible.
-
-With the existing Go module/build caches and Linux runtime dependencies present, this Go entry does not build a MyGo web frontend. It deliberately disables dependency downloads; if Go dependencies are missing, stop rather than install them without approval.
-
-Run from the repository root in a real Linux GUI session. Replace the CLI path with an existing, platform-matched CLI from this checkout, and leave the isolated directory intact for evidence/recovery:
+Run the desktop module checks from the repository root:
 
 ```bash
-(
-  export GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off
-  export GOMODCACHE="$(go env GOMODCACHE)" GOCACHE="$(go env GOCACHE)"
-  data_dir=$(mktemp -d /tmp/pi-switch-native.XXXXXX) || exit
-  mkdir -p "$data_dir/home" "$data_dir/xdg" "$data_dir/config" "$data_dir/agent/sessions" || exit
-  printf 'Isolated data: %s\n' "$data_dir"
-  export HOME="$data_dir/home" XDG_CONFIG_HOME="$data_dir/xdg"
-  unset PI_AGENT_SETTINGS PI_CODING_AGENT_DIR
-  export PI_AGENT_ROOT="$data_dir/agent"
-  export PI_SWITCH_CONFIG_DIR="$data_dir/config" PI_SWITCH_CONFIG="$data_dir/config/config.json"
-  export PI_SWITCH_DB="$data_dir/config/requests.db" PI_SWITCH_MODELS="$data_dir/models.json"
-  export PI_SWITCH_CLI_PATH=/absolute/path/to/existing/pi-switch
-  go -C desktop run .
-)
+CGO_ENABLED=0 go -C desktop test -mod=readonly ./...
+CGO_ENABLED=0 go -C desktop vet -mod=readonly ./...
+go -C desktop run -mod=readonly github.com/egoist/mygo/cmd/mygo vet .
 ```
 
-Use only fake credentials and controlled local upstream fixtures. Keep these same data-path variables when checking managed Proxy with the CLI; window close/hide and GUI quit do **not** stop Proxy. Stop only the identity-verified test service explicitly. A compile or headless widget test does not establish the mandatory Wayland/niri, IME, keyboard, scaling, theme, tray, or managed-Proxy GUI gates; record missing evidence as BLOCK in the [T02 report](../archive/docs/test-reports/mygo-t02-native-standard-2026-10-10.md).
+## Isolated development run
+
+Build the CLI first (`npm run build`), then run the desktop client with its own configuration, database, Pi model registry, agent root, and XDG home. Do not point test runs at real user data or real upstream credentials.
+
+```bash
+data_dir=$(mktemp -d /tmp/pi-switch-desktop.XXXXXX) || exit 1
+mkdir -p "$data_dir/home" "$data_dir/xdg" "$data_dir/config" "$data_dir/agent"
+
+env -u PI_SWITCH_WEBUI_PASSWORD \
+    -u PI_SWITCH_WEBUI_PASSWORD_FILE \
+    -u PI_AGENT_SETTINGS \
+    -u PI_CODING_AGENT_DIR \
+    HOME="$data_dir/home" \
+    XDG_CONFIG_HOME="$data_dir/xdg" \
+    PI_AGENT_ROOT="$data_dir/agent" \
+    PI_SWITCH_CONFIG_DIR="$data_dir/config" \
+    PI_SWITCH_CONFIG="$data_dir/config/config.json" \
+    PI_SWITCH_DB="$data_dir/config/requests.db" \
+    PI_SWITCH_MODELS="$data_dir/models.json" \
+    PI_SWITCH_CLI_PATH="$PWD/bin/pi-switch" \
+    go -C desktop run .
+```
+
+Use the same environment when invoking the CLI to inspect or stop that isolated Proxy. A headless widget test, Xvfb smoke, or successful compile does not validate interaction through a real Wayland/IME/theme/tray session.
