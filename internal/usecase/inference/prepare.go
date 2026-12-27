@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"unicode/utf8"
 
 	configdomain "github.com/heihei0299/pi-switch/internal/domain/config"
 	"github.com/heihei0299/pi-switch/internal/domain/limit"
@@ -89,7 +90,7 @@ func PrepareRequest(cfg configdomain.PiSwitchConfig, requestedModel, incomingPro
 		return PreparedRequest{}, &PreparationError{Type: "no_route", Message: "missing baseUrl"}
 	}
 	modelEntry := findModelEntry(profile, route.Model)
-	sourceBody := cloneRequestBody(body)
+	sourceBody := cloneRequestEnvelope(body)
 	sourceBody["model"] = route.Model
 	if streaming {
 		sourceBody["stream"] = true
@@ -109,7 +110,10 @@ func PrepareRequest(cfg configdomain.PiSwitchConfig, requestedModel, incomingPro
 	if streaming {
 		requestBody["stream"] = true
 	}
-	clampBody(requestBody, modelEntry, rawLength)
+	if !plan.Passthrough {
+		// Passthrough returned sourceBody itself, which was already clamped.
+		clampBody(requestBody, modelEntry, rawLength)
+	}
 	return PreparedRequest{
 		Supplier: supplier, Model: route.Model, Profile: profile, Upstream: upstream,
 		ModelEntry: modelEntry, Body: requestBody, ProtocolPlan: plan,
@@ -118,7 +122,7 @@ func PrepareRequest(cfg configdomain.PiSwitchConfig, requestedModel, incomingPro
 }
 
 func (p PreparedRequest) MinTokenRetryBody() (map[string]interface{}, error) {
-	body := cloneRequestBody(p.sourceBody)
+	body := cloneRequestEnvelope(p.sourceBody)
 	for _, key := range []string{"max_tokens", "max_output_tokens", "max_completion_tokens"} {
 		body[key] = float64(16)
 	}
@@ -139,10 +143,99 @@ func (p PreparedRequest) MinTokenRetryBody() (map[string]interface{}, error) {
 }
 
 func cloneRequestBody(body map[string]interface{}) map[string]interface{} {
+	value, clonedOK := cloneJSONValue(body)
+	if cloned, ok := value.(map[string]interface{}); clonedOK && ok {
+		return cloned
+	}
+	return cloneRequestBodyJSON(body)
+}
+
+// cloneRequestEnvelope copies the mutable top-level request fields while
+// sharing nested payload values. Preparation, protocol transforms, and token
+// clamping only replace top-level fields (or build new converted objects);
+// outbound encoding only reads nested values. Keeping large message history
+// shared avoids a second deep copy of every request.
+func cloneRequestEnvelope(body map[string]interface{}) map[string]interface{} {
+	cloned := make(map[string]interface{}, len(body))
+	for key, value := range body {
+		cloned[key] = value
+	}
+	return cloned
+}
+
+func cloneRequestBodyJSON(body map[string]interface{}) map[string]interface{} {
 	encoded, _ := json.Marshal(body)
 	var copied map[string]interface{}
 	_ = json.Unmarshal(encoded, &copied)
 	return copied
+}
+
+// cloneJSONValue mirrors the JSON marshal/unmarshal round trip for values
+// produced by decoding a request body, without encoding and reparsing the
+// payload. Unsupported value shapes fall back to the JSON path.
+func cloneJSONValue(value interface{}) (interface{}, bool) {
+	switch value := value.(type) {
+	case map[string]interface{}:
+		copied := make(map[string]interface{}, len(value))
+		for key, child := range value {
+			if !utf8.ValidString(key) {
+				return nil, false
+			}
+			cloned, ok := cloneJSONValue(child)
+			if !ok {
+				return nil, false
+			}
+			copied[key] = cloned
+		}
+		return copied, true
+	case []interface{}:
+		copied := make([]interface{}, len(value))
+		for index, child := range value {
+			cloned, ok := cloneJSONValue(child)
+			if !ok {
+				return nil, false
+			}
+			copied[index] = cloned
+		}
+		return copied, true
+	case string:
+		if !utf8.ValidString(value) {
+			return nil, false
+		}
+		return value, true
+	case float64, bool, nil:
+		return value, true
+	case float32:
+		return float64(value), true
+	case int:
+		return float64(value), true
+	case int8:
+		return float64(value), true
+	case int16:
+		return float64(value), true
+	case int32:
+		return float64(value), true
+	case int64:
+		return float64(value), true
+	case uint:
+		return float64(value), true
+	case uint8:
+		return float64(value), true
+	case uint16:
+		return float64(value), true
+	case uint32:
+		return float64(value), true
+	case uint64:
+		return float64(value), true
+	case json.Number:
+		number, err := value.Float64()
+		if err != nil {
+			return nil, false
+		}
+		return number, true
+	default:
+		return nil, false
+	}
 }
 
 func findModelEntry(profile provider.Profile, model string) *provider.ModelEntry {

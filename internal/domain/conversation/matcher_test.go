@@ -36,6 +36,23 @@ func TestMatchNormalizesBareModelAndUsesPromptAsSecondaryScore(t *testing.T) {
 	}
 }
 
+func TestMatchInputValuePromptTokensMatchesPointerInput(t *testing.T) {
+	now := time.Date(2026, 9, 10, 1, 0, 0, 0, time.UTC)
+	hint := uint64(100)
+	candidates := []Candidate{
+		{ID: "other", Model: "m", LastActiveAt: now, PromptTokensHint: &hint},
+		{ID: "exact", Model: "m", LastActiveAt: now, PromptTokensHint: uint64Ptr(200)},
+	}
+	got := Match(SourceSessionScan, MatchInput{
+		Model: "m", Timestamp: now, PromptTokensValue: 200, PromptTokensKnown: true,
+	}, candidates)
+	if got.ID != "exact" {
+		t.Fatalf("value prompt tokens did not select exact hint: %+v", got)
+	}
+}
+
+func uint64Ptr(value uint64) *uint64 { return &value }
+
 func TestMatchAmbiguousCandidatesNeverGuesses(t *testing.T) {
 	timeNow := time.Date(2026, 9, 10, 1, 0, 0, 0, time.UTC)
 	candidates := []Candidate{

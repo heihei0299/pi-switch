@@ -12,7 +12,7 @@ func TestIndexedMatcherMatchesScanForMixedCandidates(t *testing.T) {
 	rng := rand.New(rand.NewSource(17))
 	candidates := make([]Candidate, 512)
 	for i := range candidates {
-		model := []string{"m", "supplier/channel/m", "other", "foo/"}[rng.Intn(4)]
+		model := []string{"m", "supplier/channel/m", "other", "foo/", " m ", "supplier/channel/ m "}[rng.Intn(6)]
 		provider := []string{"", "supplier", "other"}[rng.Intn(3)]
 		var prompt *uint64
 		if rng.Intn(2) == 0 {
@@ -32,7 +32,7 @@ func TestIndexedMatcherMatchesScanForMixedCandidates(t *testing.T) {
 	matcher := NewMatcher(candidates)
 	for _, source := range []Source{SourceOff, SourceProxy, SourceSessionScan} {
 		for i := 0; i < 100; i++ {
-			model := []string{"m", "supplier/channel/m", "other", "foo/", "missing"}[rng.Intn(5)]
+			model := []string{"m", "supplier/channel/m", "other", "foo/", "missing", " m ", "supplier/channel/ m "}[rng.Intn(7)]
 			provider := []string{"", "supplier", "other"}[rng.Intn(3)]
 			var prompt *uint64
 			if rng.Intn(2) == 0 {

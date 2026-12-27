@@ -2,7 +2,6 @@ package bootstrap
 
 import (
 	"database/sql"
-	"time"
 
 	"github.com/heihei0299/pi-switch/internal/adapters/outbound/sqlanalytics"
 	"github.com/heihei0299/pi-switch/internal/config"
@@ -52,11 +51,8 @@ func managementConversationCandidates(source conversation.Source) []conversation
 		if candidateID == "" {
 			candidateID = id
 		}
-		if session.LastActiveAt == nil {
-			continue
-		}
-		lastActive, err := time.Parse(time.RFC3339Nano, *session.LastActiveAt)
-		if err != nil {
+		lastActive, ok := session.LastActiveTime()
+		if !ok {
 			continue
 		}
 		model := ""

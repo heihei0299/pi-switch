@@ -12,6 +12,8 @@ const timestampEpochMillisSQL = "(CAST(strftime('%s', ts) AS INTEGER) * 1000 + C
 
 const requestFactsColumns = "id,ts,provider,model,success,prompt_tokens,completion_tokens,cached_tokens,reasoning_tokens,cost,conversation_id,conversation_name,latency_ms,status,error,upstream_url"
 const aggregationFactsColumns = "ts,provider,model,success,prompt_tokens,completion_tokens,cached_tokens,reasoning_tokens,cost,conversation_id,conversation_name,latency_ms"
+const aggregationUsageColumns = "provider,model,success,prompt_tokens,completion_tokens,cached_tokens,reasoning_tokens,cost,latency_ms"
+const aggregationSummaryColumns = "success,prompt_tokens,completion_tokens,cached_tokens,cost"
 
 type Repository struct {
 	DB *sql.DB
@@ -42,11 +44,12 @@ func (r Repository) ForEachFact(ctx context.Context, window *analytics.Window, o
 		return err
 	}
 	defer rows.Close()
+	var scan requestFactScan
 	for rows.Next() {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		fact, err := scanFact(rows)
+		fact, err := scan.scan(rows)
 		if err != nil {
 			return err
 		}
@@ -58,13 +61,24 @@ func (r Repository) ForEachFact(ctx context.Context, window *analytics.Window, o
 }
 
 func (r Repository) ForEachAggregationFact(ctx context.Context, window *analytics.Window, order analytics.Order, visit func(analytics.AggregationFact) error) error {
+	return r.ForEachAggregationFactScope(ctx, window, order, analytics.AggregationFull, visit)
+}
+
+func (r Repository) ForEachAggregationFactScope(ctx context.Context, window *analytics.Window, order analytics.Order, scope analytics.AggregationScope, visit func(analytics.AggregationFact) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if r.DB == nil {
 		return fmt.Errorf("stats database is nil")
 	}
-	query := "SELECT " + aggregationFactsColumns + " FROM requests"
+	columns := aggregationFactsColumns
+	switch scope {
+	case analytics.AggregationUsageOnly:
+		columns = aggregationUsageColumns
+	case analytics.AggregationSummaryOnly:
+		columns = aggregationSummaryColumns
+	}
+	query := "SELECT " + columns + " FROM requests"
 	args := []any{}
 	if window != nil {
 		query += ` WHERE ` + timestampEpochMillisSQL + ` >= ? AND ` + timestampEpochMillisSQL + ` < ?`
@@ -80,19 +94,53 @@ func (r Repository) ForEachAggregationFact(ctx context.Context, window *analytic
 		return err
 	}
 	defer rows.Close()
-	for rows.Next() {
-		if err := ctx.Err(); err != nil {
-			return err
+	switch scope {
+	case analytics.AggregationUsageOnly:
+		var scan usageAggregationFactScan
+		for rows.Next() {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			fact, err := scan.scan(rows)
+			if err != nil {
+				return err
+			}
+			if err := visit(fact); err != nil {
+				return err
+			}
 		}
-		fact, err := scanAggregationFact(rows)
-		if err != nil {
-			return err
+		return rows.Err()
+	case analytics.AggregationSummaryOnly:
+		var scan summaryAggregationFactScan
+		for rows.Next() {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			fact, err := scan.scan(rows)
+			if err != nil {
+				return err
+			}
+			if err := visit(fact); err != nil {
+				return err
+			}
 		}
-		if err := visit(fact); err != nil {
-			return err
+		return rows.Err()
+	default:
+		var scan aggregationFactScan
+		for rows.Next() {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			fact, err := scan.scan(rows)
+			if err != nil {
+				return err
+			}
+			if err := visit(fact); err != nil {
+				return err
+			}
 		}
+		return rows.Err()
 	}
-	return rows.Err()
 }
 
 func (r Repository) PageFacts(ctx context.Context, window *analytics.Window, page, limit int) ([]analytics.RequestFact, error) {
@@ -125,11 +173,12 @@ func (r Repository) PageFacts(ctx context.Context, window *analytics.Window, pag
 	}
 	defer rows.Close()
 	facts := []analytics.RequestFact{}
+	var scan requestFactScan
 	for rows.Next() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		fact, err := scanFact(rows)
+		fact, err := scan.scan(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -141,41 +190,89 @@ func (r Repository) PageFacts(ctx context.Context, window *analytics.Window, pag
 	return facts, nil
 }
 
-func scanAggregationFact(rows *sql.Rows) (analytics.AggregationFact, error) {
-	var ts, provider, model, conversationID, conversationName sql.NullString
-	var success, prompt, completion, cached, reasoning, latency sql.NullInt64
-	var cost sql.NullFloat64
-	if err := rows.Scan(&ts, &provider, &model, &success, &prompt, &completion, &cached, &reasoning, &cost, &conversationID, &conversationName, &latency); err != nil {
+type aggregationFactScan struct {
+	ts, provider, model, conversationID, conversationName   sql.NullString
+	success, prompt, completion, cached, reasoning, latency sql.NullInt64
+	cost                                                    sql.NullFloat64
+}
+
+type usageAggregationFactScan struct {
+	provider, model                                sql.NullString
+	success, prompt, completion, cached, reasoning sql.NullInt64
+	cost                                           sql.NullFloat64
+	latency                                        sql.NullInt64
+}
+
+func (s *usageAggregationFactScan) scan(rows *sql.Rows) (analytics.AggregationFact, error) {
+	if err := rows.Scan(&s.provider, &s.model, &s.success, &s.prompt, &s.completion, &s.cached, &s.reasoning, &s.cost, &s.latency); err != nil {
 		return analytics.AggregationFact{}, err
 	}
 	return analytics.AggregationFact{
-		TS: ts.String, TSKnown: ts.Valid,
-		Provider: provider.String, Model: model.String,
-		Success: success.Int64 == 1, SuccessKnown: success.Valid,
-		PromptTokens: prompt.Int64, PromptTokensKnown: prompt.Valid,
-		CompletionTokens: completion.Int64, CompletionKnown: completion.Valid,
-		CachedTokens: cached.Int64, CachedKnown: cached.Valid,
-		ReasoningTokens: reasoning.Int64, ReasoningKnown: reasoning.Valid,
-		Cost: cost.Float64, CostKnown: cost.Valid,
-		ConversationID: conversationID.String, ConversationName: conversationName.String,
-		LatencyMs: latency.Int64, LatencyKnown: latency.Valid,
+		Provider: s.provider.String, Model: s.model.String,
+		Success: s.success.Int64 == 1, SuccessKnown: s.success.Valid,
+		PromptTokens: s.prompt.Int64, PromptTokensKnown: s.prompt.Valid,
+		CompletionTokens: s.completion.Int64, CompletionKnown: s.completion.Valid,
+		CachedTokens: s.cached.Int64, CachedKnown: s.cached.Valid,
+		ReasoningTokens: s.reasoning.Int64, ReasoningKnown: s.reasoning.Valid,
+		Cost: s.cost.Float64, CostKnown: s.cost.Valid,
+		LatencyMs: s.latency.Int64, LatencyKnown: s.latency.Valid,
 	}, nil
 }
 
-func scanFact(rows *sql.Rows) (analytics.RequestFact, error) {
-	var id int64
-	var ts, provider, model, convID, convName, errMsg, upstreamURL sql.NullString
-	var success, prompt, completion, cached, reasoning, latency, status sql.NullInt64
-	var cost sql.NullFloat64
-	if err := rows.Scan(&id, &ts, &provider, &model, &success, &prompt, &completion, &cached, &reasoning, &cost, &convID, &convName, &latency, &status, &errMsg, &upstreamURL); err != nil {
+type summaryAggregationFactScan struct {
+	success, prompt, completion, cached sql.NullInt64
+	cost                                sql.NullFloat64
+}
+
+func (s *summaryAggregationFactScan) scan(rows *sql.Rows) (analytics.AggregationFact, error) {
+	if err := rows.Scan(&s.success, &s.prompt, &s.completion, &s.cached, &s.cost); err != nil {
+		return analytics.AggregationFact{}, err
+	}
+	return analytics.AggregationFact{
+		Success: s.success.Int64 == 1, SuccessKnown: s.success.Valid,
+		PromptTokens: s.prompt.Int64, PromptTokensKnown: s.prompt.Valid,
+		CompletionTokens: s.completion.Int64, CompletionKnown: s.completion.Valid,
+		CachedTokens: s.cached.Int64, CachedKnown: s.cached.Valid,
+		Cost: s.cost.Float64, CostKnown: s.cost.Valid,
+	}, nil
+}
+
+func (s *aggregationFactScan) scan(rows *sql.Rows) (analytics.AggregationFact, error) {
+	if err := rows.Scan(&s.ts, &s.provider, &s.model, &s.success, &s.prompt, &s.completion, &s.cached, &s.reasoning, &s.cost, &s.conversationID, &s.conversationName, &s.latency); err != nil {
+		return analytics.AggregationFact{}, err
+	}
+	return analytics.AggregationFact{
+		TS: s.ts.String, TSKnown: s.ts.Valid,
+		Provider: s.provider.String, Model: s.model.String,
+		Success: s.success.Int64 == 1, SuccessKnown: s.success.Valid,
+		PromptTokens: s.prompt.Int64, PromptTokensKnown: s.prompt.Valid,
+		CompletionTokens: s.completion.Int64, CompletionKnown: s.completion.Valid,
+		CachedTokens: s.cached.Int64, CachedKnown: s.cached.Valid,
+		ReasoningTokens: s.reasoning.Int64, ReasoningKnown: s.reasoning.Valid,
+		Cost: s.cost.Float64, CostKnown: s.cost.Valid,
+		ConversationID: s.conversationID.String, ConversationName: s.conversationName.String,
+		LatencyMs: s.latency.Int64, LatencyKnown: s.latency.Valid,
+	}, nil
+}
+
+type requestFactScan struct {
+	id                                                         int64
+	ts, provider, model, convID, convName, errMsg, upstreamURL sql.NullString
+	success, prompt, completion, cached, reasoning, latency    sql.NullInt64
+	status                                                     sql.NullInt64
+	cost                                                       sql.NullFloat64
+}
+
+func (s *requestFactScan) scan(rows *sql.Rows) (analytics.RequestFact, error) {
+	if err := rows.Scan(&s.id, &s.ts, &s.provider, &s.model, &s.success, &s.prompt, &s.completion, &s.cached, &s.reasoning, &s.cost, &s.convID, &s.convName, &s.latency, &s.status, &s.errMsg, &s.upstreamURL); err != nil {
 		return analytics.RequestFact{}, err
 	}
 	return analytics.RequestFact{
-		ID: id, TS: nullableString(ts), Provider: nullableString(provider), Model: nullableString(model),
-		Success: nullableBool(success), Status: nullableInt(status), Error: nullableString(errMsg), UpstreamURL: nullableString(upstreamURL),
-		PromptTokens: nullableInt(prompt), CompletionTokens: nullableInt(completion), CachedTokens: nullableInt(cached),
-		ReasoningTokens: nullableInt(reasoning), Cost: nullableFloat(cost), ConversationID: nullableString(convID),
-		ConversationName: nullableString(convName), LatencyMs: nullableInt(latency),
+		ID: s.id, TS: nullableString(s.ts), Provider: nullableString(s.provider), Model: nullableString(s.model),
+		Success: nullableBool(s.success), Status: nullableInt(s.status), Error: nullableString(s.errMsg), UpstreamURL: nullableString(s.upstreamURL),
+		PromptTokens: nullableInt(s.prompt), CompletionTokens: nullableInt(s.completion), CachedTokens: nullableInt(s.cached),
+		ReasoningTokens: nullableInt(s.reasoning), Cost: nullableFloat(s.cost), ConversationID: nullableString(s.convID),
+		ConversationName: nullableString(s.convName), LatencyMs: nullableInt(s.latency),
 	}, nil
 }
 

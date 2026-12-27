@@ -73,6 +73,43 @@ type countedFactRepository struct {
 	pageFacts int
 }
 
+type scopedFactRepository struct {
+	rows   factMemory
+	scopes []AggregationScope
+}
+
+type allTimeSummaryMemory struct {
+	factMemory
+	allTimeCalls int
+}
+
+func (r *allTimeSummaryMemory) SummaryAllTime(ctx context.Context) (Summary, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return Summary{}, false, err
+	}
+	r.allTimeCalls++
+	return Summary{Requests: 7, PromptTokens: 8, CompletionTokens: 9, CachedTokens: 10}, true, nil
+}
+
+func (r *scopedFactRepository) ForEachFact(ctx context.Context, window *Window, order Order, visit func(RequestFact) error) error {
+	return r.rows.ForEachFact(ctx, window, order, visit)
+}
+
+func (r *scopedFactRepository) PageFacts(ctx context.Context, window *Window, page, limit int) ([]RequestFact, error) {
+	return r.rows.PageFacts(ctx, window, page, limit)
+}
+
+func (r *scopedFactRepository) ForEachAggregationFactScope(ctx context.Context, window *Window, order Order, scope AggregationScope, visit func(AggregationFact) error) error {
+	r.scopes = append(r.scopes, scope)
+	return r.rows.forEachAggregation(ctx, window, order, visit)
+}
+
+func (r factMemory) forEachAggregation(ctx context.Context, window *Window, order Order, visit func(AggregationFact) error) error {
+	return r.ForEachFact(ctx, window, order, func(fact RequestFact) error {
+		return visit(aggregationFact(fact))
+	})
+}
+
 func (r *countedFactRepository) ForEachFact(ctx context.Context, window *Window, order Order, visit func(RequestFact) error) error {
 	r.forEach++
 	return r.rows.ForEachFact(ctx, window, order, visit)
@@ -108,6 +145,41 @@ func TestStatsServiceUsesWindowAndPreservesNullableFacts(t *testing.T) {
 	}
 	if len(response.ByConversation) != 2 || response.ByConversation[0].ConversationID != "c2" {
 		t.Fatalf("unexpected conversations: %+v", response.ByConversation)
+	}
+}
+
+func TestStatsAggregationKeepsInterleavedProviderAndModelTotals(t *testing.T) {
+	rows := factMemory{
+		{ID: 1, Provider: ptr("alpha"), Model: ptr("x"), Success: ptr(true), PromptTokens: ptr(int64(10)), CompletionTokens: ptr(int64(1)), CachedTokens: ptr(int64(2)), Cost: ptr(0.25)},
+		{ID: 2, Provider: ptr("beta"), Model: ptr("y"), Success: ptr(true), PromptTokens: ptr(int64(20)), CompletionTokens: ptr(int64(2)), CachedTokens: ptr(int64(4)), Cost: ptr(0.5)},
+		{ID: 3, Provider: ptr("alpha"), Model: ptr("y"), Success: ptr(true), PromptTokens: ptr(int64(30)), CompletionTokens: ptr(int64(3)), CachedTokens: ptr(int64(6)), Cost: ptr(0.75)},
+		{ID: 4, Provider: ptr("beta"), Model: ptr("x"), Success: ptr(false), PromptTokens: ptr(int64(40)), CompletionTokens: ptr(int64(4)), CachedTokens: ptr(int64(8)), Cost: ptr(1.0)},
+	}
+	service := NewService(rows, conversation.SourceOff, nil)
+	got, err := service.Stats(nil, 0, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.TotalRequests != 4 || got.OKRequests != 3 || got.FailedRequests != 1 ||
+		got.TotalTokens["input"] != 60 || got.TotalTokens["output"] != 6 || got.TotalTokens["cached"] != 12 ||
+		got.TotalCost == nil || *got.TotalCost != 1.5 {
+		t.Fatalf("total stats = %+v", got)
+	}
+	alpha := got.ByProvider["alpha"]
+	if alpha.Total != 2 || alpha.OK != 2 || alpha.Failed != 0 || alpha.PromptTokens != 40 || alpha.OutputTokens != 4 || alpha.CachedTokens != 8 || alpha.Cost == nil || *alpha.Cost != 1.0 {
+		t.Errorf("alpha stats = %+v", alpha)
+	}
+	beta := got.ByProvider["beta"]
+	if beta.Total != 2 || beta.OK != 1 || beta.Failed != 1 || beta.PromptTokens != 20 || beta.OutputTokens != 2 || beta.CachedTokens != 4 || beta.Cost == nil || *beta.Cost != 0.5 {
+		t.Errorf("beta stats = %+v", beta)
+	}
+	x := got.ByModel["x"]
+	if x.Total != 2 || x.OK != 1 || x.PromptTokens != 10 || x.OutputTokens != 1 || x.CachedTokens != 2 || x.Cost == nil || *x.Cost != 0.25 {
+		t.Errorf("model x stats = %+v", x)
+	}
+	y := got.ByModel["y"]
+	if y.Total != 2 || y.OK != 2 || y.PromptTokens != 50 || y.OutputTokens != 5 || y.CachedTokens != 10 || y.Cost == nil || *y.Cost != 1.25 {
+		t.Errorf("model y stats = %+v", y)
 	}
 }
 
@@ -323,6 +395,33 @@ func TestSummaryAggregatesSuccessfulRequests(t *testing.T) {
 	}
 }
 
+func TestSummaryUsesAllTimeRepositoryOnlyWithoutWindow(t *testing.T) {
+	center := time.Date(2026, 9, 10, 12, 0, 0, 0, time.UTC)
+	repository := &allTimeSummaryMemory{factMemory: factMemory{
+		{ID: 1, TS: ptr(center.Format(time.RFC3339)), Success: ptr(true), PromptTokens: ptr(int64(10)), CompletionTokens: ptr(int64(5))},
+	}}
+	service := NewService(repository, conversation.SourceOff, nil)
+	all, err := service.Summary(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if all.Requests != 7 || all.PromptTokens != 8 || all.CompletionTokens != 9 || all.CachedTokens != 10 || repository.allTimeCalls != 1 {
+		t.Fatalf("all-time summary = %+v, calls = %d", all, repository.allTimeCalls)
+	}
+	windowed, err := service.Summary(&Window{From: center.Add(-time.Hour).UnixMilli(), To: center.Add(time.Hour).UnixMilli()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if windowed.Requests != 1 || windowed.PromptTokens != 10 || repository.allTimeCalls != 1 {
+		t.Fatalf("windowed summary = %+v, all-time calls = %d", windowed, repository.allTimeCalls)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := service.SummaryContext(ctx, nil); !errors.Is(err, context.Canceled) || repository.allTimeCalls != 1 {
+		t.Fatalf("cancelled summary error = %v, calls = %d", err, repository.allTimeCalls)
+	}
+}
+
 func TestExportRequestsPreservesAliasesUnknownsAndOrder(t *testing.T) {
 	service := NewService(factMemory{
 		{ID: 1, TS: ptr("2026-09-10T12:00:00Z"), Provider: ptr("supplier"), Model: ptr("known"), Success: ptr(true), PromptTokens: ptr(int64(10)), CompletionTokens: ptr(int64(5)), CachedTokens: ptr(int64(2)), Cost: ptr(0.25), LatencyMs: ptr(int64(12))},
@@ -475,5 +574,29 @@ func TestContextQueryStopsOnCancellation(t *testing.T) {
 	}
 	if _, err := service.SummaryContext(ctx, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("SummaryContext error = %v, want context.Canceled", err)
+	}
+}
+
+func TestServiceSelectsTheNarrowestAggregationScope(t *testing.T) {
+	rows := factMemory{{ID: 1, TS: ptr("2026-09-10T12:00:00Z"), Provider: ptr("p"), Model: ptr("m"), Success: ptr(true), PromptTokens: ptr(int64(10)), CompletionTokens: ptr(int64(5)), Cost: ptr(0.25)}}
+	for _, tc := range []struct {
+		name   string
+		source conversation.Source
+		run    func(Service) error
+		want   AggregationScope
+	}{
+		{"summary", conversation.SourceSessionScan, func(s Service) error { _, err := s.Summary(nil); return err }, AggregationSummaryOnly},
+		{"stats source off", conversation.SourceOff, func(s Service) error { _, err := s.Stats(nil, 0, 50); return err }, AggregationUsageOnly},
+		{"stats source scan", conversation.SourceSessionScan, func(s Service) error { _, err := s.Stats(nil, 0, 50); return err }, AggregationFull},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repository := &scopedFactRepository{rows: rows}
+			if err := tc.run(NewService(repository, tc.source, nil)); err != nil {
+				t.Fatal(err)
+			}
+			if len(repository.scopes) == 0 || repository.scopes[0] != tc.want {
+				t.Fatalf("aggregation scopes = %v, want first %v", repository.scopes, tc.want)
+			}
+		})
 	}
 }

@@ -132,6 +132,17 @@ func TestUsageKnownFlagsPreservePartialAndRejectInvalidCounts(t *testing.T) {
 	}
 }
 
+func TestSseUsageParserHandleDataProcessesTrimmedField(t *testing.T) {
+	parser := NewSseUsageParser()
+	parser.HandleData([]byte(`{"usage":{"prompt_tokens":9,"completion_tokens":2}}`))
+	parser.HandleData([]byte("[DONE]"))
+	parser.HandleData(nil)
+	summary := parser.Finish()
+	if summary == nil || summary.PromptTokens != 9 || summary.CompletionTokens != 2 || !summary.PromptTokensKnown || !summary.CompletionTokensKnown {
+		t.Fatalf("summary=%+v, want prompt=9 completion=2", summary)
+	}
+}
+
 func TestSseUsageParserRejectsOversizedIncompleteFrame(t *testing.T) {
 	parser := NewSseUsageParser()
 	if parser.Push(bytes.Repeat([]byte{'x'}, maxSSEFrameBytes+1)) {
@@ -139,5 +150,64 @@ func TestSseUsageParserRejectsOversizedIncompleteFrame(t *testing.T) {
 	}
 	if parser.Push([]byte("data: [DONE]\n\n")) {
 		t.Fatal("parser recovered after overflow")
+	}
+}
+
+func TestSseUsageParserReadsEscapedUsageAndMultipleFramesPerChunk(t *testing.T) {
+	parser := NewSseUsageParser()
+	if !parser.Push([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"usage\"}}]}\n\n")) {
+		t.Fatal("frame without a usage member was rejected")
+	}
+	if parser.Finish() != nil {
+		t.Fatal("text mentioning usage was treated as a usage member")
+	}
+	parser = NewSseUsageParser()
+	chunk := "data: {\"schedule\":7}\r\n\r\ndata: {\"us\\u0061ge\":{\"input_tokens\":7,\"output_tokens\":3,\"input_tokens_details\":{\"cached_tokens\":2}}}\n\n"
+	if !parser.Push([]byte(chunk)) {
+		t.Fatal("multiple complete frames in one chunk were rejected")
+	}
+	summary := parser.Finish()
+	if summary == nil || summary.PromptTokens != 7 || summary.CompletionTokens != 3 || summary.CachedTokens != 2 || !summary.CachedTokensKnown {
+		t.Fatalf("escaped usage summary = %+v", summary)
+	}
+}
+
+func TestSseUsageParserFrameLimitIncludesSeparator(t *testing.T) {
+	prefix := []byte("data: ")
+	separator := []byte("\n\n")
+	atLimit := append(append([]byte(nil), prefix...), bytes.Repeat([]byte{'x'}, maxSSEFrameBytes-len(prefix)-len(separator))...)
+	atLimit = append(atLimit, separator...)
+	parser := NewSseUsageParser()
+	if !parser.Push(atLimit) {
+		t.Fatal("frame ending at the byte limit was rejected")
+	}
+
+	overLimit := append(append([]byte(nil), atLimit[:len(atLimit)-len(separator)]...), 'x')
+	overLimit = append(overLimit, separator...)
+	parser = NewSseUsageParser()
+	if parser.Push(overLimit) {
+		t.Fatal("frame exceeding the byte limit by one byte was accepted")
+	}
+}
+
+func TestFindSSEFrameEndSelectsEarliestSeparator(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		data  string
+		end   int
+		next  int
+		found bool
+	}{
+		{"lf before crlf", "a\n\nb\r\n\r\nc", 1, 3, true},
+		{"crlf before lf", "a\r\n\r\nb\n\nc", 1, 5, true},
+		{"crlf starts earlier but ends later", "a\n\nb\r\n\r\nc", 1, 3, true},
+		{"incomplete", "a\nb\r\nc", 0, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			end, next, found := findSSEFrameEnd([]byte(tc.data))
+			if end != tc.end || next != tc.next || found != tc.found {
+				t.Fatalf("findSSEFrameEnd(%q) = (%d, %d, %t), want (%d, %d, %t)", tc.data, end, next, found, tc.end, tc.next, tc.found)
+			}
+		})
 	}
 }

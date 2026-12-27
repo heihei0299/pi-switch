@@ -2,6 +2,8 @@ package inference
 
 import (
 	"encoding/json"
+	jsontext "encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 
 	"github.com/heihei0299/pi-switch/internal/domain/usage"
@@ -15,9 +17,10 @@ type processedResponse struct {
 
 func processNonStreamResponse(request PreparedRequest, raw []byte) (processedResponse, error) {
 	body := raw
-	var response map[string]interface{}
+	var usageSum *usage.UsageSummary
 	if request.ProtocolPlan.NeedsConvert() {
-		if err := json.Unmarshal(raw, &response); err != nil {
+		var response map[string]interface{}
+		if err := unmarshalUpstreamJSON(raw, &response); err != nil {
 			return processedResponse{}, fmt.Errorf("upstream response is not valid JSON: %w", err)
 		}
 		converted, err := request.ProtocolPlan.TransformResponse(response, request.Model)
@@ -28,9 +31,15 @@ func processNonStreamResponse(request PreparedRequest, raw []byte) (processedRes
 		if err != nil {
 			return processedResponse{}, fmt.Errorf("converted response is not serializable: %w", err)
 		}
+		usageSum = usage.ExtractUsage(response)
 	} else {
-		_ = json.Unmarshal(raw, &response)
+		usageSum = usage.ExtractUsageJSON(raw)
 	}
-	usageSum := usage.ExtractUsage(response)
 	return processedResponse{Body: body, Usage: usageSum, Cost: usage.CalcUsageCost(request.ModelEntry, usageSum)}, nil
+}
+
+// Unmarshal uses the v2 decoder with the map semantics callers depend on:
+// duplicate names keep their last value and invalid UTF-8 is replaced.
+func unmarshalUpstreamJSON(raw []byte, dst *map[string]interface{}) error {
+	return jsonv2.Unmarshal(raw, dst, jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true))
 }

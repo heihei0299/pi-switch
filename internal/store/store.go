@@ -95,15 +95,8 @@ func Open(path string) (*sql.DB, error) {
 			return nil, err
 		}
 	}
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", sqliteDSN(path))
 	if err != nil {
-		return nil, err
-	}
-	// Serialize short SQLite writer contention (startup migration, request
-	// logging, and concurrent explicit import triggers) instead of surfacing
-	// SQLITE_BUSY to an otherwise idempotent caller.
-	if _, err := db.Exec(`PRAGMA busy_timeout = 5000`); err != nil {
-		_ = db.Close()
 		return nil, err
 	}
 	if err := ensureTable(db); err != nil {
@@ -111,6 +104,18 @@ func Open(path string) (*sql.DB, error) {
 		return nil, err
 	}
 	return db, nil
+}
+
+// sqliteDSN applies connection-local pragmas to every pooled connection, not
+// just whichever connection happened to run the initial setup statement.
+// busy_timeout serializes short writer contention; WAL avoids a rollback
+// journal fsync per inserted request while keeping synchronous=FULL.
+func sqliteDSN(path string) string {
+	separator := "?"
+	if strings.Contains(path, "?") {
+		separator = "&"
+	}
+	return path + separator + "_busy_timeout=5000&_journal_mode=WAL"
 }
 
 func ensureTable(db *sql.DB) error {
@@ -264,6 +269,12 @@ func GetDB() (*sql.DB, error) {
 	defer muDB.Unlock()
 	path := DBPath()
 	if cachedDB != nil && cachedPath == path {
+		// A live pool with an idle connection needs no probe. db.Close clears
+		// OpenConnections, so a closed or drained handle still goes through
+		// Ping and gets reopened below.
+		if cachedDB.Stats().OpenConnections > 0 {
+			return cachedDB, nil
+		}
 		if err := cachedDB.Ping(); err == nil {
 			return cachedDB, nil
 		}

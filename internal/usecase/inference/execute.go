@@ -2,7 +2,6 @@ package inference
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"strings"
@@ -35,7 +34,7 @@ type NonStreamOutcome struct {
 }
 
 func ExecuteNonStream(ctx context.Context, prepared PreparedRequest, build OutboundRequestBuilder) NonStreamOutcome {
-	body, _ := json.Marshal(prepared.Body)
+	body, _ := marshalOutboundBody(prepared.Body)
 	outbound, err := build(body)
 	if err != nil {
 		return NonStreamOutcome{Kind: NonStreamOutcomeError, Status: 502, Error: err.Error(), ErrorType: "upstream_error"}
@@ -67,7 +66,7 @@ func retryNonStream(ctx context.Context, prepared PreparedRequest, build Outboun
 	if err != nil {
 		return NonStreamOutcome{}, false
 	}
-	encoded, _ := json.Marshal(body)
+	encoded, _ := marshalOutboundBody(body)
 	outbound, err := build(encoded)
 	if err != nil {
 		return NonStreamOutcome{}, false

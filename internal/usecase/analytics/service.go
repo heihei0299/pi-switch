@@ -8,6 +8,7 @@ import (
 	"io"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/heihei0299/pi-switch/internal/domain/conversation"
@@ -64,6 +65,28 @@ type AggregationRepository interface {
 	ForEachAggregationFact(context.Context, *Window, Order, func(AggregationFact) error) error
 }
 
+// AggregationScope names the fields a caller folds. Repositories may use it
+// to project away columns the fold never reads; the full scope is the
+// compatibility path for repositories that do not implement the scoped port.
+type AggregationScope uint8
+
+const (
+	AggregationFull AggregationScope = iota
+	AggregationUsageOnly
+	AggregationSummaryOnly
+)
+
+// ScopedAggregationRepository is an optional projection-aware read path.
+type ScopedAggregationRepository interface {
+	ForEachAggregationFactScope(context.Context, *Window, Order, AggregationScope, func(AggregationFact) error) error
+}
+
+// AllTimeSummaryRepository folds the unwindowed summary without streaming one
+// row per request. ok false requests the generic row-fold fallback.
+type AllTimeSummaryRepository interface {
+	SummaryAllTime(context.Context) (summary Summary, ok bool, err error)
+}
+
 type Service struct {
 	repository Repository
 	Source     conversation.Source
@@ -94,23 +117,30 @@ func (s Service) Summary(window *Window) (Summary, error) {
 }
 
 func (s Service) SummaryContext(ctx context.Context, window *Window) (Summary, error) {
+	if window == nil {
+		if repository, ok := s.repository.(AllTimeSummaryRepository); ok {
+			if summary, handled, err := repository.SummaryAllTime(ctx); err != nil || handled {
+				return summary, err
+			}
+		}
+	}
 	var out Summary
-	err := s.forEachFact(ctx, window, OldestFirst, func(fact RequestFact) error {
+	err := s.forEachAggregationFactScope(ctx, window, OldestFirst, AggregationSummaryOnly, func(fact AggregationFact) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if fact.Success == nil || !*fact.Success {
+		if !fact.SuccessKnown || !fact.Success {
 			return nil
 		}
 		out.Requests++
 		if fact.countable() {
-			out.PromptTokens += *fact.PromptTokens
-			out.CompletionTokens += *fact.CompletionTokens
-			if fact.CachedTokens != nil {
-				out.CachedTokens += *fact.CachedTokens
+			out.PromptTokens += fact.PromptTokens
+			out.CompletionTokens += fact.CompletionTokens
+			if fact.CachedKnown {
+				out.CachedTokens += fact.CachedTokens
 			}
-			if fact.Cost != nil {
-				out.Cost = addCost(out.Cost, *fact.Cost)
+			if fact.CostKnown {
+				out.Cost = addCost(out.Cost, fact.Cost)
 			}
 		}
 		return nil
@@ -427,9 +457,19 @@ func (s Service) StatsContext(ctx context.Context, window *Window, page, limit i
 	if s.Source != conversation.SourceOff {
 		conversations = map[string]*conversationAggregate{}
 	}
+	activeProvider := ""
+	var providerStat ProviderStat
+	providerActive := false
+	activeModel := ""
+	var modelStat ModelStat
+	modelActive := false
 	factIndex := 0
 
-	err := s.forEachAggregationFact(ctx, window, NewestFirst, func(fact AggregationFact) error {
+	scope := AggregationFull
+	if s.Source == conversation.SourceOff {
+		scope = AggregationUsageOnly
+	}
+	err := s.forEachAggregationFactScope(ctx, window, NewestFirst, scope, func(fact AggregationFact) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -461,7 +501,14 @@ func (s Service) StatsContext(ctx context.Context, window *Window, page, limit i
 		}
 
 		provider := valueOr(fact.Provider, "unknown")
-		providerStat := response.ByProvider[provider]
+		if !providerActive || provider != activeProvider {
+			if providerActive {
+				response.ByProvider[activeProvider] = providerStat
+			}
+			providerStat = response.ByProvider[provider]
+			activeProvider = provider
+			providerActive = true
+		}
 		providerStat.Total++
 		if fact.SuccessKnown && fact.Success {
 			providerStat.OK++
@@ -482,10 +529,16 @@ func (s Service) StatsContext(ctx context.Context, window *Window, page, limit i
 				providerStat.Cost = addCost(providerStat.Cost, fact.Cost)
 			}
 		}
-		response.ByProvider[provider] = providerStat
 
 		model := valueOr(fact.Model, "unknown")
-		modelStat := response.ByModel[model]
+		if !modelActive || model != activeModel {
+			if modelActive {
+				response.ByModel[activeModel] = modelStat
+			}
+			modelStat = response.ByModel[model]
+			activeModel = model
+			modelActive = true
+		}
 		modelStat.Total++
 		if fact.SuccessKnown && fact.Success {
 			modelStat.OK++
@@ -504,7 +557,6 @@ func (s Service) StatsContext(ctx context.Context, window *Window, page, limit i
 				modelStat.Cost = addCost(modelStat.Cost, fact.Cost)
 			}
 		}
-		response.ByModel[model] = modelStat
 
 		var result conversation.MatchResult
 		if s.Source != conversation.SourceOff {
@@ -516,6 +568,12 @@ func (s Service) StatsContext(ctx context.Context, window *Window, page, limit i
 	})
 	if err != nil {
 		return StatsResponse{}, err
+	}
+	if providerActive {
+		response.ByProvider[activeProvider] = providerStat
+	}
+	if modelActive {
+		response.ByModel[activeModel] = modelStat
 	}
 	if err := ctx.Err(); err != nil {
 		return StatsResponse{}, err
@@ -663,8 +721,15 @@ func (s Service) forEachFact(ctx context.Context, window *Window, order Order, v
 }
 
 func (s Service) forEachAggregationFact(ctx context.Context, window *Window, order Order, visit func(AggregationFact) error) error {
+	return s.forEachAggregationFactScope(ctx, window, order, AggregationFull, visit)
+}
+
+func (s Service) forEachAggregationFactScope(ctx context.Context, window *Window, order Order, scope AggregationScope, visit func(AggregationFact) error) error {
 	if s.repository == nil {
 		return fmt.Errorf("stats database is nil")
+	}
+	if repository, ok := s.repository.(ScopedAggregationRepository); ok {
+		return repository.ForEachAggregationFactScope(ctx, window, order, scope, visit)
 	}
 	if repository, ok := s.repository.(AggregationRepository); ok {
 		return repository.ForEachAggregationFact(ctx, window, order, visit)
@@ -693,22 +758,23 @@ func (s Service) matcher() *conversation.Matcher {
 }
 
 func (s Service) match(matcher *conversation.Matcher, fact RequestFact) conversation.MatchResult {
+	explicitID := valueString(fact.ConversationID)
+	model := valueString(fact.Model)
 	var timestamp time.Time
-	if fact.TS != nil {
+	if s.Source == conversation.SourceSessionScan && needsSessionMatch(explicitID, model) && fact.TS != nil {
 		timestamp, _ = parseTimestamp(*fact.TS)
 	}
-	var promptTokens *uint64
+	var promptTokens uint64
+	promptKnown := false
 	if fact.PromptTokens != nil && *fact.PromptTokens >= 0 {
-		value := uint64(*fact.PromptTokens)
-		promptTokens = &value
+		promptTokens, promptKnown = uint64(*fact.PromptTokens), true
 	}
 	input := conversation.MatchInput{
-		ExplicitID:   valueString(fact.ConversationID),
+		ExplicitID:   explicitID,
 		ExplicitName: valueString(fact.ConversationName),
 		Provider:     valueString(fact.Provider),
-		Model:        valueString(fact.Model),
-		Timestamp:    timestamp,
-		PromptTokens: promptTokens,
+		Model:        model,
+		Timestamp:    timestamp, PromptTokensValue: promptTokens, PromptTokensKnown: promptKnown,
 	}
 	if matcher == nil {
 		return conversation.Match(s.Source, input, nil)
@@ -718,26 +784,30 @@ func (s Service) match(matcher *conversation.Matcher, fact RequestFact) conversa
 
 func (s Service) matchAggregation(matcher *conversation.Matcher, fact AggregationFact) conversation.MatchResult {
 	var timestamp time.Time
-	if fact.TSKnown {
+	if s.Source == conversation.SourceSessionScan && needsSessionMatch(fact.ConversationID, fact.Model) && fact.TSKnown {
 		timestamp, _ = parseTimestamp(fact.TS)
 	}
-	var promptTokens *uint64
+	var promptTokens uint64
+	promptKnown := false
 	if fact.PromptTokensKnown && fact.PromptTokens >= 0 {
-		value := uint64(fact.PromptTokens)
-		promptTokens = &value
+		promptTokens, promptKnown = uint64(fact.PromptTokens), true
 	}
 	input := conversation.MatchInput{
 		ExplicitID:   fact.ConversationID,
 		ExplicitName: fact.ConversationName,
 		Provider:     fact.Provider,
 		Model:        fact.Model,
-		Timestamp:    timestamp,
-		PromptTokens: promptTokens,
+		Timestamp:    timestamp, PromptTokensValue: promptTokens, PromptTokensKnown: promptKnown,
 	}
 	if matcher == nil {
 		return conversation.Match(s.Source, input, nil)
 	}
 	return matcher.Match(s.Source, input)
+}
+
+func needsSessionMatch(explicitID, model string) bool {
+	explicitID = strings.TrimSpace(explicitID)
+	return (explicitID == "" || explicitID == conversation.UnlabeledID) && strings.TrimSpace(model) != ""
 }
 
 type conversationAggregate struct {

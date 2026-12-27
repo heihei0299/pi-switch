@@ -221,6 +221,32 @@ type StreamEventConverter interface {
 	UsagePayload() interface{}
 }
 
+// TypedStreamEvent is one already-converted downstream event. Value encodes to
+// the same JSON object as the map returned by StreamEventConverter.PushEvent.
+type TypedStreamEvent struct {
+	Type    string
+	Value   interface{}
+	Failure bool
+}
+
+// TypedStreamEventConverter is the optional streaming hot path. It accepts the
+// raw upstream data bytes so converters can decode only the fields they need and
+// emit typed JSON values instead of intermediate map trees. The returned
+// terminal flag is independent of converter state and reports whether the
+// upstream event itself was terminal.
+type TypedStreamEventConverter interface {
+	PushTypedEvent(data []byte) (events []TypedStreamEvent, terminal bool, err error)
+	FinishTyped() []TypedStreamEvent
+}
+
+// TypedStreamEventEmitter streams converted events directly into a callback.
+// The callback must consume an event, including its Value, before returning;
+// implementations may reuse event storage between callbacks.
+type TypedStreamEventEmitter interface {
+	PushTypedEventTo(data []byte, emit func(TypedStreamEvent)) (terminal bool, err error)
+	FinishTypedTo(emit func(TypedStreamEvent))
+}
+
 // PushEvent adapts ChatSseToResponses to StreamEventConverter.
 func (c *ChatSseToResponses) PushEvent(data map[string]interface{}) ([]map[string]interface{}, error) {
 	return c.PushFrame(data)

@@ -2,7 +2,6 @@ package inference
 
 import (
 	"context"
-	"encoding/json"
 	"io"
 )
 
@@ -28,7 +27,7 @@ type StreamOutcome struct {
 }
 
 func ExecuteStream(ctx context.Context, prepared PreparedRequest, build OutboundRequestBuilder, start StreamResponseStarter, sink StreamSink) StreamOutcome {
-	body, _ := json.Marshal(prepared.Body)
+	body, _ := marshalOutboundBody(prepared.Body)
 	outbound, err := build(body)
 	if err != nil {
 		return StreamOutcome{Kind: StreamOutcomeError, ErrorType: "upstream_error", Facts: StreamFacts{Status: 502, Error: err.Error()}}

@@ -19,6 +19,8 @@ type nativeProvidersPage struct {
 	selected                                                int
 	list                                                    ui.ListState
 	usage                                                   []application.ProviderUsageWindow
+	draftValidityDraft                                      string
+	draftValidity                                           bool
 }
 
 func (p *nativeProvidersPage) cancelDraft() {
@@ -27,6 +29,17 @@ func (p *nativeProvidersPage) cancelDraft() {
 	p.usage = nil
 	p.editing, p.adding, p.confirm, p.composing = false, false, false, false
 	p.advancedOpen, p.deleteOpen = false, false
+}
+
+// draftValid remembers whether the rendered draft parses. The editor renders
+// twice per frame (warning and Save state); a redraw only reuses the result
+// until the draft text changes.
+func (p *nativeProvidersPage) draftValid() bool {
+	if p.draftValidityDraft != p.draft {
+		p.draftValidityDraft = p.draft
+		p.draftValidity = json.Valid([]byte(p.draft))
+	}
+	return p.draftValidity
 }
 
 func (p *nativeProvidersPage) newDraft() {
@@ -235,13 +248,13 @@ func (p *nativeProvidersPage) editView(shell *desktopShell, c *ui.Context) {
 	keyInput := ui.TextInput(c, &p.key).Password().Label("Replacement API key (empty = unchanged)").Disabled(p.busy || p.confirm)
 	editor := ui.TextArea(c, &p.draft).Label("Provider / channels / models JSON").Height(360).Fill().Disabled(p.busy || p.confirm)
 	p.composing = nameInput.Composing() || channelInput.Composing() || keyInput.Composing() || editor.Composing()
-	if !json.Valid([]byte(p.draft)) {
+	if !p.draftValid() {
 		ui.Text(c, "Invalid JSON; draft retained and Save disabled.").TextColor(c.Theme().Warning)
 	}
 	// Auxiliary inputs render below this row, so the guard reads the live
 	// composition state instead of the value captured when the row was built.
 	ui.Row(c).Gap(8).HandleInput(blockComposingLive(func() bool { return p.composing })).Children(func() {
-		if ui.PrimaryButton(c, "Save provider…").Disabled(p.busy || p.confirm || p.composing || strings.TrimSpace(p.name) == "" || !json.Valid([]byte(p.draft))).Clicked() {
+		if ui.PrimaryButton(c, "Save provider…").Disabled(p.busy || p.confirm || p.composing || strings.TrimSpace(p.name) == "" || !p.draftValid()).Clicked() {
 			p.action, p.confirm = "save", true
 		}
 		if ui.Button(c, "Cancel provider draft").Disabled(p.busy || p.confirm).Clicked() {

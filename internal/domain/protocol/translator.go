@@ -687,6 +687,11 @@ type ChatSseToResponses struct {
 	ToolCalls          []ChatToolCallState
 	Usage              interface{}
 	FinishReason       string
+
+	typedInput                 chatResponsesInput
+	typedTextDeltaScratch      chatResponsesTextDeltaEvent
+	typedArgumentsDeltaScratch chatResponsesArgumentsDeltaEvent
+	textBuilder                strings.Builder
 }
 
 func NewChatSseToResponses(model string) *ChatSseToResponses {
@@ -728,12 +733,12 @@ func (c *ChatSseToResponses) PushFrame(data map[string]interface{}) ([]map[strin
 	}
 	if reasoning, ok := delta["reasoning_content"].(string); ok && reasoning != "" {
 		events = append(events, c.openText()...)
-		c.Text += reasoning
+		c.appendText(reasoning)
 		events = append(events, c.emitTextDelta(reasoning))
 	}
 	if content, ok := delta["content"].(string); ok && content != "" {
 		events = append(events, c.openText()...)
-		c.Text += content
+		c.appendText(content)
 		events = append(events, c.emitTextDelta(content))
 	}
 	if tc, ok := delta["tool_calls"].([]interface{}); ok {
@@ -792,6 +797,17 @@ func chatUsageToResponsesUsageGeneric(u interface{}) map[string]interface{} {
 		return chatUsageToResponsesUsage(m)
 	}
 	return nil
+}
+
+// appendText preserves Text as the complete accumulated value while avoiding
+// a full string copy for every upstream delta.
+func (c *ChatSseToResponses) appendText(delta string) {
+	if c.Text != c.textBuilder.String() {
+		c.textBuilder.Reset()
+		c.textBuilder.WriteString(c.Text)
+	}
+	c.textBuilder.WriteString(delta)
+	c.Text = c.textBuilder.String()
 }
 
 func (c *ChatSseToResponses) outputItemStatus() string {

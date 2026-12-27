@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -51,31 +53,38 @@ func handleModels(c *gin.Context) {
 
 // --- proxy helpers ---
 func conversationIDFrom(headers http.Header, body map[string]interface{}, source string) (string, string) {
+	sourceValue := conversation.Source(source)
+	if sourceValue == conversation.SourceOff {
+		return conversation.UnlabeledID, ""
+	}
 	id := ""
-	if v := headers.Get("x-conversation-id"); v != "" {
+	if v := headers.Get("X-Conversation-Id"); v != "" {
 		id = v
-	} else if v := headers.Get("x-opencode-session"); v != "" {
+	} else if v := headers.Get("X-Opencode-Session"); v != "" {
 		id = v
 	} else if v, ok := body["conversation_id"].(string); ok {
 		id = v
 	}
+	trimmedID := strings.TrimSpace(id)
+	if trimmedID != "" && trimmedID != conversation.UnlabeledID {
+		return trimmedID, conversation.SanitizeDisplayName(headers.Get("X-Conversation-Name"))
+	}
+	if sourceValue != conversation.SourceSessionScan {
+		return conversation.UnlabeledID, ""
+	}
+
 	model, _ := body["model"].(string)
-	var promptHint *uint64
+	var promptValue uint64
+	promptKnown := false
 	if pt, ok := body["prompt_tokens"].(float64); ok && pt >= 0 {
-		u := uint64(pt)
-		promptHint = &u
+		promptValue, promptKnown = uint64(pt), true
 	}
-	var candidates []conversation.Candidate
-	if strings.TrimSpace(id) == "" || strings.TrimSpace(id) == conversation.UnlabeledID {
-		candidates = conversationCandidates(sessionScanCandidates(source))
-	}
-	result := conversation.Match(conversation.Source(source), conversation.MatchInput{
-		ExplicitID:   id,
-		ExplicitName: conversation.SanitizeDisplayName(headers.Get("x-conversation-name")),
-		Model:        model,
-		Timestamp:    time.Now(),
-		PromptTokens: promptHint,
-	}, candidates)
+	result := sessionScanMatcher().Match(sourceValue, conversation.MatchInput{
+		Model:             model,
+		Timestamp:         time.Now(),
+		PromptTokensValue: promptValue,
+		PromptTokensKnown: promptKnown,
+	})
 	return result.ID, result.Name
 }
 
@@ -131,8 +140,8 @@ func handleChatCompletions(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var body map[string]interface{}
-	if err := json.Unmarshal(raw, &body); err != nil {
+	body, err := decodeInferenceRequestBody(raw)
+	if err != nil {
 		body = map[string]interface{}{}
 	}
 	rawLen := len(raw)
@@ -217,6 +226,20 @@ func handleChatCompletions(c *gin.Context) {
 		contentType = "application/json"
 	}
 	c.Data(outcome.Status, contentType, outcome.Body)
+}
+
+// decodeInferenceRequestBody uses the v2 decoder while preserving the map
+// decoding behavior of encoding/json for duplicate names and invalid UTF-8.
+// Request bodies with duplicate fields keep their last value, and invalid
+// UTF-8 bytes are replaced rather than turning the whole body into an empty
+// fallback.
+func decodeInferenceRequestBody(raw []byte) (map[string]interface{}, error) {
+	var body map[string]interface{}
+	err := jsonv2.Unmarshal(raw, &body,
+		jsontext.AllowDuplicateNames(true),
+		jsontext.AllowInvalidUTF8(true),
+	)
+	return body, err
 }
 
 func handleStream(c *gin.Context, cfg config.PiSwitchConfig, prepared inference.PreparedRequest, convID, convName string, start time.Time) {

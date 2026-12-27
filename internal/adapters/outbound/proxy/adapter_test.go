@@ -3,6 +3,7 @@ package proxy
 import (
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -71,6 +72,9 @@ func TestBuildOutboundRequestMergesPolicyAndMetadata(t *testing.T) {
 	if outbound.Metadata.URL != outbound.Request.URL.String() || !outbound.Metadata.HasAuthorization {
 		t.Fatalf("unsafe/incomplete metadata: %+v", outbound.Metadata)
 	}
+	if len(outbound.Metadata.HeaderNames) == 0 || !sort.StringsAreSorted(outbound.Metadata.HeaderNames) {
+		t.Fatalf("header metadata is not sorted: %+v", outbound.Metadata.HeaderNames)
+	}
 
 	body, err := io.ReadAll(outbound.Request.Body)
 	if err != nil {
@@ -78,6 +82,51 @@ func TestBuildOutboundRequestMergesPolicyAndMetadata(t *testing.T) {
 	}
 	if got := string(body); !strings.Contains(got, `"model":"m"`) {
 		t.Fatalf("body = %s", got)
+	}
+}
+
+func TestApplyOpenCodeSessionAffinityHeaderMatchesHostCaseInsensitively(t *testing.T) {
+	outgoing := http.Header{}
+	ApplyOpenCodeSessionAffinityHeader("HTTPS://OPENCODE.AI/zen/go/v1", http.Header{
+		"X-Opencode-Session": []string{"session-1"},
+		"X-Opencode-Client":  []string{"pi"},
+	}, outgoing)
+	if got := outgoing.Get("x-opencode-session"); got != "session-1" {
+		t.Fatalf("x-opencode-session = %q", got)
+	}
+	if got := outgoing.Get("x-opencode-client"); got != "pi" {
+		t.Fatalf("x-opencode-client = %q", got)
+	}
+}
+
+func TestBuildOutboundRequestAffinityOverridesConfiguredHeaderValues(t *testing.T) {
+	outbound, err := BuildOutboundRequest(OutboundRequestPlan{
+		Upstream: provider.Upstream{
+			BaseURL: "https://opencode.ai/zen/go/v1",
+			Headers: map[string]string{"X-Channel": "channel"},
+		},
+		Path: "/v1/chat/completions",
+		ProfileHeaders: map[string]string{
+			"x-opencode-session": "configured-session",
+			"X-Profile":          "profile",
+		},
+		IncomingHeaders: http.Header{
+			"X-Opencode-Session": []string{"incoming-session"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	headers := outbound.Request.Header
+	if got := headers.Get("x-opencode-session"); got != "incoming-session" {
+		t.Fatalf("x-opencode-session = %q, want incoming-session", got)
+	}
+	if values := headers["X-Opencode-Session"]; len(values) != 1 {
+		t.Fatalf("x-opencode-session values = %q, want one value", values)
+	}
+	headers["X-Channel"] = append(headers["X-Channel"], "second")
+	if got := headers.Get("X-Profile"); got != "profile" {
+		t.Fatalf("X-Profile changed after appending another header value: %q", got)
 	}
 }
 

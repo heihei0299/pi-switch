@@ -153,6 +153,7 @@ func TestRelayStreamPassThroughFailsOnReadErrorOrFailureEvent(t *testing.T) {
 		readErr       error
 	}{
 		{"read error", "data: {\"choices\":[]}\n\n", protocol.FormatOpenAIChat, io.ErrUnexpectedEOF},
+		{"chat null error member", "data: {\"error\":null}\n\n", protocol.FormatOpenAIChat, io.EOF},
 		{"response failed", "event: response.failed\ndata: {\"type\":\"response.failed\"}\n\n", protocol.FormatOpenAIResponses, io.EOF},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -221,6 +222,9 @@ func (w *relayDiscardWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+var generatedEmptySSEFrame = []byte("data: {}\n\n")
+var generatedDoneSSEFrame = []byte("data: [DONE]\n\n")
+
 type generatedSSEBody struct {
 	remaining int
 	frame     []byte
@@ -232,7 +236,7 @@ func (b *generatedSSEBody) Read(p []byte) (int, error) {
 	n := 0
 	for n < len(p) && b.remaining > 0 {
 		if len(b.frame) == 0 {
-			b.frame = []byte("data: {}\n\n")
+			b.frame = generatedEmptySSEFrame
 		}
 		copyN := min(len(p)-n, min(b.remaining, len(b.frame)))
 		copy(p[n:], b.frame[:copyN])
@@ -240,7 +244,7 @@ func (b *generatedSSEBody) Read(p []byte) (int, error) {
 		b.remaining -= copyN
 		b.frame = b.frame[copyN:]
 		if len(b.frame) == 0 && b.remaining > 0 {
-			b.frame = []byte("data: {}\n\n")
+			b.frame = generatedEmptySSEFrame
 		}
 	}
 	if n > 0 {
@@ -248,7 +252,7 @@ func (b *generatedSSEBody) Read(p []byte) (int, error) {
 	}
 	if !b.done {
 		b.done = true
-		return copy(p, []byte("data: [DONE]\n\n")), nil
+		return copy(p, generatedDoneSSEFrame), nil
 	}
 	return 0, io.EOF
 }
@@ -349,6 +353,38 @@ func TestRelayStreamLongPassThroughDoesNotRetainWholeResponse(t *testing.T) {
 	}
 }
 
+func TestRelayStreamPassThroughParsesEveryDataField(t *testing.T) {
+	payload := []byte("data: {\"choices\":[]}\ndata: {\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n")
+	writer := newRelayTestSink()
+	facts := RelayStream(context.Background(), StreamInput{
+		UpstreamStatus: 200,
+		Body:           io.NopCloser(bytes.NewReader(payload)),
+		UpstreamFormat: protocol.FormatOpenAIChat,
+	}, writer)
+	if !facts.Success || writer.String() != string(payload) {
+		t.Fatalf("facts=%+v output=%q", facts, writer.String())
+	}
+	if facts.Usage == nil || facts.Usage.PromptTokens != 7 || facts.Usage.CompletionTokens != 3 {
+		t.Fatalf("usage=%+v, want final data field tokens 7/3", facts.Usage)
+	}
+}
+
+func TestRelayStreamPassThroughTrimsUnicodeSSESpace(t *testing.T) {
+	payload := []byte("data: \u00a0{\"usage\":{\"prompt_tokens\":4}}\u00a0\r\n\r\ndata: [DONE]\n\n")
+	writer := newRelayTestSink()
+	facts := RelayStream(context.Background(), StreamInput{
+		UpstreamStatus: 200,
+		Body:           io.NopCloser(bytes.NewReader(payload)),
+		UpstreamFormat: protocol.FormatOpenAIChat,
+	}, writer)
+	if !facts.Success || writer.String() != string(payload) {
+		t.Fatalf("facts=%+v output=%q", facts, writer.String())
+	}
+	if facts.Usage == nil || facts.Usage.PromptTokens != 4 || !facts.Usage.PromptTokensKnown {
+		t.Fatalf("usage=%+v, want prompt tokens 4", facts.Usage)
+	}
+}
+
 func BenchmarkRelayStreamLongPassThrough(b *testing.B) {
 	for _, streamBytes := range []int{(1 << 20) / 10 * 10, (32 << 20) / 10 * 10} {
 		b.Run(fmt.Sprintf("%dKiB", streamBytes>>10), func(b *testing.B) {
@@ -365,5 +401,54 @@ func BenchmarkRelayStreamLongPassThrough(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func BenchmarkRelayStreamConverted(b *testing.B) {
+	var payload bytes.Buffer
+	for i := 0; i < 1000; i++ {
+		payload.WriteString("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n")
+	}
+	payload.WriteString("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{}}\n\n")
+	raw := payload.Bytes()
+	b.ReportMetric(float64(len(raw)), "stream_bytes")
+	b.SetBytes(int64(len(raw)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		facts := RelayStream(context.Background(), StreamInput{
+			UpstreamStatus:   200,
+			Body:             io.NopCloser(bytes.NewReader(raw)),
+			UpstreamFormat:   protocol.FormatOpenAIResponses,
+			DownstreamFormat: protocol.FormatOpenAIChat,
+			Converter:        protocol.NewResponsesSseToChat("model"),
+		}, &relayDiscardWriter{})
+		if !facts.Success {
+			b.Fatalf("converted stream facts=%+v", facts)
+		}
+	}
+}
+
+func BenchmarkRelayStreamConvertedChatToResponses(b *testing.B) {
+	var payload bytes.Buffer
+	for i := 0; i < 1000; i++ {
+		payload.WriteString("data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n")
+	}
+	payload.WriteString("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+	payload.WriteString("data: [DONE]\n\n")
+	raw := payload.Bytes()
+	b.ReportMetric(float64(len(raw)), "stream_bytes")
+	b.SetBytes(int64(len(raw)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		facts := RelayStream(context.Background(), StreamInput{
+			UpstreamStatus:   200,
+			Body:             io.NopCloser(bytes.NewReader(raw)),
+			UpstreamFormat:   protocol.FormatOpenAIChat,
+			DownstreamFormat: protocol.FormatOpenAIResponses,
+			Converter:        protocol.NewChatSseToResponses("model"),
+		}, &relayDiscardWriter{})
+		if !facts.Success {
+			b.Fatalf("converted chat stream facts=%+v", facts)
+		}
 	}
 }

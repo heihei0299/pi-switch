@@ -2,6 +2,7 @@ package scan
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -16,6 +17,26 @@ type PiSession struct {
 	LastActiveAt     *string `json:"lastActiveAt,omitempty"`
 	Model            *string `json:"model,omitempty"`
 	PromptTokensHint *uint64 `json:"promptTokensHint,omitempty"`
+
+	lastActiveTime      time.Time
+	lastActiveTimeKnown bool
+}
+
+// LastActiveTime returns the parsed activity timestamp. The scan fills the
+// cache fields when parsing the file so request and stats paths do not repeat
+// time.Parse for every session in an unchanged snapshot.
+func (s PiSession) LastActiveTime() (time.Time, bool) {
+	if s.lastActiveTimeKnown {
+		return s.lastActiveTime, true
+	}
+	if s.LastActiveAt == nil {
+		return time.Time{}, false
+	}
+	value, err := time.Parse(time.RFC3339Nano, *s.LastActiveAt)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return value, true
 }
 
 func SessionsDir() string {
@@ -54,16 +75,44 @@ func Scan() map[string]PiSession {
 func ScanCached() map[string]PiSession {
 	dir := SessionsDir()
 	sessionScanCache.Lock()
+	prepareCachedScanLocked(dir)
+	cached := cloneSessions(sessionScanCache.sessions)
+	sessionScanCache.Unlock()
+	return cached
+}
 
+// ScanCachedVersion returns the generation of the cached snapshot without
+// copying its map. Callers building derived indexes can reuse them until the
+// generation changes.
+func ScanCachedVersion() uint64 {
+	dir := SessionsDir()
+	sessionScanCache.Lock()
+	prepareCachedScanLocked(dir)
+	version := sessionScanCache.generation
+	sessionScanCache.Unlock()
+	return version
+}
+
+// ScanCachedSnapshot returns a private copy of the cached snapshot together
+// with the generation it came from.
+func ScanCachedSnapshot() (map[string]PiSession, uint64) {
+	dir := SessionsDir()
+	sessionScanCache.Lock()
+	prepareCachedScanLocked(dir)
+	cached := cloneSessions(sessionScanCache.sessions)
+	version := sessionScanCache.generation
+	sessionScanCache.Unlock()
+	return cached, version
+}
+
+func prepareCachedScanLocked(dir string) {
 	if sessionScanCache.sessions != nil && sessionScanCache.dir == dir {
 		if time.Since(sessionScanCache.scanned) >= sessionScanCacheTTL && !sessionScanCache.refreshing {
 			sessionScanCache.refreshing = true
 			generation := sessionScanCache.generation
 			go refreshSessionScan(dir, generation)
 		}
-		cached := cloneSessions(sessionScanCache.sessions)
-		sessionScanCache.Unlock()
-		return cached
+		return
 	}
 
 	// The first request, or a changed session directory, must establish a
@@ -74,9 +123,6 @@ func ScanCached() map[string]PiSession {
 	sessionScanCache.refreshing = false
 	sessionScanCache.sessions = scanDir(dir)
 	sessionScanCache.scanned = time.Now()
-	cached := cloneSessions(sessionScanCache.sessions)
-	sessionScanCache.Unlock()
-	return cached
 }
 
 func refreshSessionScan(dir string, generation uint64) {
@@ -87,6 +133,7 @@ func refreshSessionScan(dir string, generation uint64) {
 		sessionScanCache.sessions = sessions
 		sessionScanCache.scanned = time.Now()
 		sessionScanCache.refreshing = false
+		sessionScanCache.generation++
 	}
 }
 
@@ -127,20 +174,20 @@ func parseFile(path string) *PiSession {
 	if !scanner.Scan() {
 		return nil
 	}
-	first := scanner.Text()
-	var header map[string]interface{}
-	if err := json.Unmarshal([]byte(first), &header); err != nil {
+	var header [4][]byte
+	if !scanJSONObject(scanner.Bytes(), sessionHeaderFields, false, header[:]) {
 		return nil
 	}
-	if header["type"] != "session" {
+	headerType, _ := decodedJSONString(header[0])
+	if headerType != "session" {
 		return nil
 	}
-	id, _ := header["id"].(string)
+	id, _ := decodedJSONString(header[1])
 	if id == "" {
 		return nil
 	}
-	cwd, _ := header["cwd"].(string)
-	ts, _ := header["timestamp"].(string)
+	cwd, _ := decodedJSONString(header[2])
+	ts, _ := decodedJSONString(header[3])
 	title := cwd
 	if idx := strings.LastIndex(cwd, "/"); idx >= 0 && idx+1 < len(cwd) {
 		title = cwd[idx+1:]
@@ -148,110 +195,271 @@ func parseFile(path string) *PiSession {
 	if title == "" {
 		title = id
 	}
-	var lastActive *string
-	if ts != "" {
-		cpy := ts
-		lastActive = &cpy
+	var lastActiveBytes []byte
+	hasLastActive := ts != ""
+	if hasLastActive {
+		lastActiveBytes = append(lastActiveBytes, ts...)
 	}
-	var model *string
-	var promptHint *uint64
-	var firstUserText *string
+	var model string
+	hasModel := false
+	var promptHint uint64
+	hasPromptHint := false
+	var firstUserText string
+	hasFirstUserText := false
+	var usageValue float64
+	var scanned sessionEntryJSON
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
 			continue
 		}
-		var v map[string]interface{}
-		if err := json.Unmarshal([]byte(line), &v); err != nil {
+		scanned = sessionEntryJSON{}
+		if !scanSessionEntryJSON(line, &scanned) {
 			continue
 		}
-		typ, _ := v["type"].(string)
-		if typ == "session_info" {
-			if name, ok := v["name"].(string); ok && strings.TrimSpace(name) != "" {
+		entry := &scanned.Entry
+		entryType := rawJSON(entry[0])
+		switch {
+		case rawStringEquals(entryType, "session_info"):
+			if name, ok := rawJSONString(rawJSON(entry[1])); ok && strings.TrimSpace(name) != "" {
 				n := strings.TrimSpace(name)
-				if len([]rune(n)) > 60 {
-					n = string([]rune(n)[:60])
-				}
-				title = n
+				title = truncateRunes(n, 60)
 			}
-		}
-		if typ == "message" {
-			if t, ok := v["timestamp"].(string); ok && t != "" {
-				if lastActive == nil || t > *lastActive {
-					cpy := t
-					lastActive = &cpy
-				}
+		case rawStringEquals(entryType, "message"):
+			if t, greater, ok := greaterJSONString(rawJSON(entry[2]), lastActiveBytes, hasLastActive); ok && greater {
+				lastActiveBytes = append(lastActiveBytes[:0], t...)
+				hasLastActive = true
 			}
-			if mid, ok := v["modelId"].(string); ok && mid != "" {
-				cpy := mid
-				model = &cpy
-			} else if msg, ok := v["message"].(map[string]interface{}); ok {
-				if mid, ok := msg["model"].(string); ok && mid != "" {
-					cpy := mid
-					model = &cpy
-				}
-				if firstUserText == nil {
-					if role, _ := msg["role"].(string); role == "user" {
-						if content, ok := msg["content"]; ok {
-							var txt string
-							if s, ok := content.(string); ok {
-								txt = strings.TrimSpace(s)
-							} else if arr, ok := content.([]interface{}); ok {
-								for _, part := range arr {
-									if pm, ok := part.(map[string]interface{}); ok && pm["type"] == "text" {
-										if t, ok := pm["text"].(string); ok {
-											if txt != "" {
-												txt += " "
-											}
-											txt += t
-										}
-									}
-								}
-								txt = strings.TrimSpace(txt)
-							}
-							if txt != "" {
-								if len([]rune(txt)) > 60 {
-									txt = string([]rune(txt)[:60])
-								}
-								txt = strings.Map(func(r rune) rune {
-									if r < 32 {
-										return ' '
-									}
-									return r
-								}, txt)
-								txt = strings.TrimSpace(txt)
-								cpy := txt
-								firstUserText = &cpy
-							}
-						}
-					}
-				}
-				if usage, ok := msg["usage"].(map[string]interface{}); ok {
-					if inp, ok := usage["input"].(float64); ok {
-						u := uint64(inp)
-						promptHint = &u
-					} else if inp, ok := usage["prompt_tokens"].(float64); ok {
-						u := uint64(inp)
-						promptHint = &u
+			if mid, ok := rawJSONString(rawJSON(entry[3])); ok && mid != "" {
+				model = mid
+				hasModel = true
+				continue
+			}
+			if !scanned.MessageObject {
+				continue
+			}
+			msg := &scanned.Message
+			if mid, ok := rawJSONStringValue(rawJSON(msg[0]), model); ok && mid != "" {
+				model = mid
+				hasModel = true
+			}
+			if !hasFirstUserText && rawStringEquals(rawJSON(msg[1]), "user") {
+				if txt, ok := scannedContentText(rawJSON(msg[2])); ok {
+					txt = strings.TrimSpace(txt)
+					if txt != "" {
+						txt = truncateRunes(txt, 60)
+						txt = sanitizeControlRunes(txt)
+						firstUserText = strings.TrimSpace(txt)
+						hasFirstUserText = true
 					}
 				}
 			}
-		}
-		if typ == "model_change" {
-			if mid, ok := v["modelId"].(string); ok && mid != "" {
-				cpy := mid
-				model = &cpy
+			if scanned.UsageObject {
+				if input, ok := rawJSONFloatInto(rawJSON(scanned.Usage[0]), &usageValue); ok {
+					promptHint = uint64(input)
+					hasPromptHint = true
+				} else if input, ok := rawJSONFloatInto(rawJSON(scanned.Usage[1]), &usageValue); ok {
+					promptHint = uint64(input)
+					hasPromptHint = true
+				}
+			}
+		case rawStringEquals(entryType, "model_change"):
+			if mid, ok := rawJSONString(rawJSON(entry[3])); ok && mid != "" {
+				model = mid
+				hasModel = true
 			}
 		}
 	}
-	if firstUserText != nil {
+	if hasFirstUserText {
 		basename := cwd
 		if idx := strings.LastIndex(cwd, "/"); idx >= 0 {
 			basename = cwd[idx+1:]
 		}
 		if title == basename || title == "" {
-			title = *firstUserText
+			title = firstUserText
 		}
 	}
-	return &PiSession{ID: id, Title: title, LastActiveAt: lastActive, Model: model, PromptTokensHint: promptHint}
+	var lastActivePtr *string
+	if hasLastActive {
+		value := string(lastActiveBytes)
+		lastActivePtr = &value
+	}
+	var modelPtr *string
+	if hasModel {
+		value := model
+		modelPtr = &value
+	}
+	var promptHintPtr *uint64
+	if hasPromptHint {
+		value := promptHint
+		promptHintPtr = &value
+	}
+	session := &PiSession{ID: id, Title: title, LastActiveAt: lastActivePtr, Model: modelPtr, PromptTokensHint: promptHintPtr}
+	if lastActivePtr != nil {
+		if parsed, err := time.Parse(time.RFC3339Nano, *lastActivePtr); err == nil {
+			session.lastActiveTime = parsed
+			session.lastActiveTimeKnown = true
+		}
+	}
+	return session
+}
+
+type rawJSON []byte
+
+func (r *rawJSON) UnmarshalJSON(data []byte) error {
+	*r = data
+	return nil
+}
+
+func rawJSONString(raw rawJSON) (string, bool) {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return "", false
+	}
+	if bytes.IndexByte(raw, '\\') < 0 {
+		return string(raw[1 : len(raw)-1]), true
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return "", false
+	}
+	return value, true
+}
+
+func decodedJSONString(raw []byte) (string, bool) {
+	if len(raw) == 0 || raw[0] != '"' {
+		return "", false
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return "", false
+	}
+	return value, true
+}
+
+func rawJSONStringValue(raw rawJSON, current string) (string, bool) {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return "", false
+	}
+	if bytes.IndexByte(raw, '\\') < 0 {
+		value := raw[1 : len(raw)-1]
+		if len(value) == len(current) {
+			same := true
+			for i := range value {
+				if value[i] != current[i] {
+					same = false
+					break
+				}
+			}
+			if same {
+				return current, true
+			}
+		}
+		return string(value), true
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return "", false
+	}
+	return value, true
+}
+
+func rawStringEquals(raw rawJSON, want string) bool {
+	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' && bytes.IndexByte(raw, '\\') < 0 {
+		return string(raw[1:len(raw)-1]) == want
+	}
+	value, ok := rawJSONString(raw)
+	return ok && value == want
+}
+
+func greaterJSONString(raw rawJSON, current []byte, known bool) ([]byte, bool, bool) {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return nil, false, false
+	}
+	if bytes.IndexByte(raw, '\\') < 0 {
+		value := raw[1 : len(raw)-1]
+		if len(value) == 0 {
+			return value, false, true
+		}
+		return value, !known || bytes.Compare(value, current) > 0, true
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil || value == "" {
+		return nil, false, err == nil
+	}
+	return []byte(value), !known || value > string(current), true
+}
+
+func rawJSONFloatInto(raw rawJSON, value *float64) (float64, bool) {
+	if len(raw) == 0 || (raw[0] != '-' && (raw[0] < '0' || raw[0] > '9')) {
+		return 0, false
+	}
+	*value = 0
+	if err := json.Unmarshal(raw, value); err != nil {
+		return 0, false
+	}
+	return *value, true
+}
+
+func scannedContentText(raw rawJSON) (string, bool) {
+	if len(raw) == 0 {
+		return "", false
+	}
+	switch raw[0] {
+	case '"':
+		return rawJSONString(raw)
+	case '[':
+		var parts []interface{}
+		if err := json.Unmarshal(raw, &parts); err != nil {
+			return "", false
+		}
+		var text string
+		for _, part := range parts {
+			pm, ok := part.(map[string]interface{})
+			if !ok || pm["type"] != "text" {
+				continue
+			}
+			value, ok := pm["text"].(string)
+			if !ok {
+				continue
+			}
+			if text != "" {
+				text += " "
+			}
+			text += value
+		}
+		return text, true
+	default:
+		return "", false
+	}
+}
+
+func truncateRunes(value string, max int) string {
+	count := 0
+	for index := range value {
+		if count == max {
+			return value[:index]
+		}
+		count++
+	}
+	return value
+}
+
+func sanitizeControlRunes(value string) string {
+	index := -1
+	for i := 0; i < len(value); i++ {
+		if value[i] < 32 {
+			index = i
+			break
+		}
+	}
+	if index < 0 {
+		return value
+	}
+	bytesValue := []byte(value)
+	for i := index; i < len(bytesValue); i++ {
+		if bytesValue[i] < 32 {
+			bytesValue[i] = ' '
+		}
+	}
+	return string(bytesValue)
 }

@@ -120,6 +120,24 @@ func BenchmarkStatsAndConversations(b *testing.B) {
 	}
 }
 
+func BenchmarkSummaryHistory(b *testing.B) {
+	for _, count := range []int{10_000, 100_000, 1_000_000} {
+		b.Run(fmt.Sprintf("rows_%d", count), func(b *testing.B) {
+			db := benchmarkStatsDB(b, count)
+			defer db.Close()
+			service := analytics.NewService(sqlanalytics.New(db), conversation.SourceOff, nil)
+			ctx := context.Background()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := service.SummaryContext(ctx, nil); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func benchmarkStatsDB(b *testing.B, count int) *sql.DB {
 	return benchmarkStatsDBWithTimestamps(b, count, func(int) string { return "2026-09-10T12:00:00Z" })
 }

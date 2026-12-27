@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 
 	"github.com/egoist/mygo/ui"
@@ -109,7 +108,7 @@ func (p *nativeProvidersPage) networkControls(shell *desktopShell, c *ui.Context
 	ui.Text(c, "Against the draft").TextColor(c.Theme().TextMuted)
 	fetchInput := ui.TextInput(c, &p.fetchChannel).Label("Fetch models for channel").Disabled(p.busy || p.confirm)
 	p.composing = p.composing || fetchInput.Composing()
-	blocked := p.busy || p.confirm || p.composing || !json.Valid([]byte(p.draft))
+	blocked := p.busy || p.confirm || p.composing || !p.draftValid()
 	// The copy-name input renders below this row, so the guard reads the live
 	// composition state: a preedit there must not start a network request.
 	ui.Row(c).Gap(8).HandleInput(blockComposingLive(func() bool { return p.composing })).Children(func() {

@@ -37,7 +37,11 @@ type MatchInput struct {
 	Provider     string
 	Model        string
 	Timestamp    time.Time
-	PromptTokens *uint64
+	// PromptTokens retains pointer-based callers. New hot paths can provide
+	// value + known to avoid allocating a uint64 solely for this input.
+	PromptTokens      *uint64
+	PromptTokensValue uint64
+	PromptTokensKnown bool
 }
 
 type Candidate struct {
@@ -47,6 +51,13 @@ type Candidate struct {
 	Model            string
 	LastActiveAt     time.Time
 	PromptTokensHint *uint64
+
+	// Match-time normalizations cached by NewMatcher. They are unexported so
+	// callers cannot make them diverge from the public fields.
+	indexed             bool
+	normalizedProvider  string
+	normalizedModel     string
+	normalizedBareModel string
 }
 
 type MatchResult struct {
@@ -57,10 +68,46 @@ type MatchResult struct {
 }
 
 type scoredCandidate struct {
-	candidate   Candidate
+	candidate   *Candidate
 	timeDiff    time.Duration
 	promptDiff  uint64
 	promptKnown bool
+}
+
+// topCandidates keeps only the first two candidates in the stable ordering
+// consumed by the ambiguity check.
+type topCandidates struct {
+	best, second         scoredCandidate
+	haveBest, haveSecond bool
+}
+
+func (t *topCandidates) add(scored scoredCandidate) {
+	if !t.haveBest || scoredCandidateLess(scored, t.best) {
+		if t.haveBest {
+			t.second, t.haveSecond = t.best, true
+		}
+		t.best, t.haveBest = scored, true
+	} else if !t.haveSecond || scoredCandidateLess(scored, t.second) {
+		t.second, t.haveSecond = scored, true
+	}
+}
+
+func (t topCandidates) result() MatchResult {
+	if !t.haveBest || t.haveSecond && ambiguous(t.best, t.second) {
+		return unlabeled()
+	}
+	matchSource := MatchSourceSessionHeuristic
+	confidence := MatchConfidenceHeuristic
+	if t.best.timeDiff == 0 && t.best.promptKnown {
+		matchSource = MatchSourceSessionExact
+		confidence = MatchConfidenceExact
+	}
+	return MatchResult{
+		ID:         t.best.candidate.ID,
+		Name:       t.best.candidate.Name,
+		Source:     matchSource,
+		Confidence: confidence,
+	}
 }
 
 type Matcher struct {
@@ -78,7 +125,12 @@ func NewMatcher(candidates []Candidate) *Matcher {
 		if model == "" {
 			continue
 		}
-		key := BareModel(model)
+		bareModel := BareModel(model)
+		candidate.indexed = true
+		candidate.normalizedProvider = NormalizeProvider(candidate.Provider)
+		candidate.normalizedModel = model
+		candidate.normalizedBareModel = bareModel
+		key := bareModel
 		if key == "" {
 			key = model
 		}
@@ -104,10 +156,73 @@ func (m *Matcher) Match(source Source, input MatchInput) MatchResult {
 		key = model
 	}
 	candidates := m.byModel[key]
+	if len(candidates) == 0 {
+		return unlabeled()
+	}
+	requestBareModel := BareModel(model)
+	requestProvider := NormalizeProvider(input.Provider)
+	requestPrompt, requestPromptKnown := inputPromptTokens(input)
 	from, to := input.Timestamp.Add(-matchWindow), input.Timestamp.Add(matchWindow)
 	first := sort.Search(len(candidates), func(i int) bool { return !candidates[i].LastActiveAt.Before(from) })
 	last := sort.Search(len(candidates), func(i int) bool { return candidates[i].LastActiveAt.After(to) })
-	return Match(source, input, candidates[first:last])
+	if first >= last {
+		return unlabeled()
+	}
+
+	// The snapshot is sorted by LastActiveAt. Expand from the timestamp
+	// insertion point instead of scoring every candidate in the two-second
+	// window: once two matches exist, a strictly later timestamp cannot enter
+	// the ordering consumed by ambiguity detection.
+	mid := sort.Search(len(candidates), func(i int) bool {
+		return !candidates[i].LastActiveAt.Before(input.Timestamp)
+	})
+	if mid < first {
+		mid = first
+	}
+	if mid > last {
+		mid = last
+	}
+	left, right := mid-1, mid
+	var top topCandidates
+	for left >= first || right < last {
+		index, diff := left, time.Duration(0)
+		if left < first {
+			index, diff = right, candidates[right].LastActiveAt.Sub(input.Timestamp)
+			right++
+		} else if right >= last {
+			index, diff = left, input.Timestamp.Sub(candidates[left].LastActiveAt)
+			left--
+		} else {
+			leftDiff := input.Timestamp.Sub(candidates[left].LastActiveAt)
+			rightDiff := candidates[right].LastActiveAt.Sub(input.Timestamp)
+			if leftDiff <= rightDiff {
+				index, diff = left, leftDiff
+				left--
+			} else {
+				index, diff = right, rightDiff
+				right++
+			}
+		}
+		if top.haveSecond && diff > top.second.timeDiff {
+			break
+		}
+		candidate := &candidates[index]
+		if requestProvider != "" && candidate.normalizedProvider != "" && requestProvider != candidate.normalizedProvider {
+			continue
+		}
+		if candidate.normalizedModel == "" ||
+			(model != candidate.normalizedModel && (requestBareModel == "" || requestBareModel != candidate.normalizedBareModel)) {
+			continue
+		}
+		promptDiff, promptKnown := promptDistance(requestPrompt, requestPromptKnown, candidate.PromptTokensHint)
+		top.add(scoredCandidate{
+			candidate:   candidate,
+			timeDiff:    diff,
+			promptDiff:  promptDiff,
+			promptKnown: promptKnown,
+		})
+	}
+	return top.result()
 }
 
 // Match applies the single conversation attribution policy used by both
@@ -135,17 +250,23 @@ func Match(source Source, input MatchInput, candidates []Candidate) MatchResult 
 	requestModel := strings.TrimSpace(input.Model)
 	requestBareModel := BareModel(requestModel)
 	requestProvider := NormalizeProvider(input.Provider)
-	scored := make([]scoredCandidate, 0, len(candidates))
-	for _, candidate := range candidates {
-		if strings.TrimSpace(candidate.ID) == "" || candidate.LastActiveAt.IsZero() {
-			continue
+	requestPrompt, requestPromptKnown := inputPromptTokens(input)
+	var top topCandidates
+	for index := range candidates {
+		candidate := &candidates[index]
+		candidateProvider, candidateModel, candidateBareModel := candidate.normalizedProvider, candidate.normalizedModel, candidate.normalizedBareModel
+		if !candidate.indexed {
+			if strings.TrimSpace(candidate.ID) == "" || candidate.LastActiveAt.IsZero() {
+				continue
+			}
+			candidateProvider = NormalizeProvider(candidate.Provider)
+			candidateModel = strings.TrimSpace(candidate.Model)
+			candidateBareModel = BareModel(candidateModel)
 		}
-		candidateProvider := NormalizeProvider(candidate.Provider)
 		if requestProvider != "" && candidateProvider != "" && requestProvider != candidateProvider {
 			continue
 		}
-		candidateModel := strings.TrimSpace(candidate.Model)
-		if candidateModel == "" || !modelsEqual(requestModel, requestBareModel, candidateModel) {
+		if candidateModel == "" || (requestModel != candidateModel && (requestBareModel == "" || requestBareModel != candidateBareModel)) {
 			continue
 		}
 		diff := input.Timestamp.Sub(candidate.LastActiveAt)
@@ -155,47 +276,29 @@ func Match(source Source, input MatchInput, candidates []Candidate) MatchResult 
 		if diff > matchWindow {
 			continue
 		}
-		promptDiff, promptKnown := promptDistance(input.PromptTokens, candidate.PromptTokensHint)
-		scored = append(scored, scoredCandidate{
+		promptDiff, promptKnown := promptDistance(requestPrompt, requestPromptKnown, candidate.PromptTokensHint)
+		scored := scoredCandidate{
 			candidate:   candidate,
 			timeDiff:    diff,
 			promptDiff:  promptDiff,
 			promptKnown: promptKnown,
-		})
+		}
+		top.add(scored)
 	}
-	if len(scored) == 0 {
-		return unlabeled()
-	}
+	return top.result()
+}
 
-	sort.SliceStable(scored, func(i, j int) bool {
-		if scored[i].timeDiff != scored[j].timeDiff {
-			return scored[i].timeDiff < scored[j].timeDiff
-		}
-		if scored[i].promptKnown != scored[j].promptKnown {
-			return scored[i].promptKnown
-		}
-		if scored[i].promptDiff != scored[j].promptDiff {
-			return scored[i].promptDiff < scored[j].promptDiff
-		}
-		return scored[i].candidate.ID < scored[j].candidate.ID
-	})
-
-	best := scored[0]
-	if len(scored) > 1 && ambiguous(best, scored[1]) {
-		return unlabeled()
+func scoredCandidateLess(left, right scoredCandidate) bool {
+	if left.timeDiff != right.timeDiff {
+		return left.timeDiff < right.timeDiff
 	}
-	matchSource := MatchSourceSessionHeuristic
-	confidence := MatchConfidenceHeuristic
-	if best.timeDiff == 0 && best.promptKnown {
-		matchSource = MatchSourceSessionExact
-		confidence = MatchConfidenceExact
+	if left.promptKnown != right.promptKnown {
+		return !left.promptKnown
 	}
-	return MatchResult{
-		ID:         best.candidate.ID,
-		Name:       best.candidate.Name,
-		Source:     matchSource,
-		Confidence: confidence,
+	if left.promptDiff != right.promptDiff {
+		return left.promptDiff < right.promptDiff
 	}
+	return left.candidate.ID < right.candidate.ID
 }
 
 func ambiguous(best, second scoredCandidate) bool {
@@ -210,19 +313,24 @@ func ambiguous(best, second scoredCandidate) bool {
 	return !best.promptKnown && !second.promptKnown
 }
 
-func promptDistance(a, b *uint64) (uint64, bool) {
-	if a == nil || b == nil {
-		return unknownPromptDistance, false
+func inputPromptTokens(input MatchInput) (uint64, bool) {
+	if input.PromptTokensKnown {
+		return input.PromptTokensValue, true
 	}
-	if *a > *b {
-		return *a - *b, true
+	if input.PromptTokens == nil {
+		return 0, false
 	}
-	return *b - *a, true
+	return *input.PromptTokens, true
 }
 
-func modelsEqual(request, requestBare, candidate string) bool {
-	candidate = strings.TrimSpace(candidate)
-	return request == candidate || requestBare != "" && requestBare == BareModel(candidate)
+func promptDistance(a uint64, aKnown bool, b *uint64) (uint64, bool) {
+	if !aKnown || b == nil {
+		return unknownPromptDistance, false
+	}
+	if a > *b {
+		return a - *b, true
+	}
+	return *b - a, true
 }
 
 // NormalizeProvider trims the provider identity at the matcher boundary.

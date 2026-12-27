@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -36,7 +37,7 @@ func configPath() string {
 // loadConfig is the server's single config read path. It returns the error
 // instead of a fallback so no handler continues with a silently empty config.
 func loadConfig() (config.PiSwitchConfig, error) {
-	cfg, _, err := bootstrap.LoadConfig(configPath())
+	cfg, _, err := bootstrap.LoadConfigReadOnly(configPath())
 	return cfg, err
 }
 
@@ -466,11 +467,8 @@ func conversationCandidates(sessions map[string]scan.PiSession) []conversation.C
 		if candidateID == "" {
 			candidateID = id
 		}
-		if sess.LastActiveAt == nil {
-			continue
-		}
-		lastActive, err := time.Parse(time.RFC3339Nano, *sess.LastActiveAt)
-		if err != nil {
+		lastActive, ok := sess.LastActiveTime()
+		if !ok {
 			continue
 		}
 		model := ""
@@ -486,6 +484,38 @@ func conversationCandidates(sessions map[string]scan.PiSession) []conversation.C
 		})
 	}
 	return candidates
+}
+
+var sessionScanMatcherCache struct {
+	sync.Mutex
+	version uint64
+	matcher *conversation.Matcher
+}
+
+// sessionScanMatcher builds the model/time index once per scan generation.
+// Request lookup no longer reparses every session timestamp or scans every
+// candidate for each inference request.
+func sessionScanMatcher() *conversation.Matcher {
+	version := scan.ScanCachedVersion()
+	sessionScanMatcherCache.Lock()
+	if sessionScanMatcherCache.matcher != nil && sessionScanMatcherCache.version == version {
+		matcher := sessionScanMatcherCache.matcher
+		sessionScanMatcherCache.Unlock()
+		return matcher
+	}
+	sessionScanMatcherCache.Unlock()
+
+	sessions, snapshotVersion := scan.ScanCachedSnapshot()
+	matcher := conversation.NewMatcher(conversationCandidates(sessions))
+
+	sessionScanMatcherCache.Lock()
+	if sessionScanMatcherCache.matcher == nil || sessionScanMatcherCache.version < snapshotVersion {
+		sessionScanMatcherCache.version = snapshotVersion
+		sessionScanMatcherCache.matcher = matcher
+	}
+	matcher = sessionScanMatcherCache.matcher
+	sessionScanMatcherCache.Unlock()
+	return matcher
 }
 
 // effectiveConversationID is kept as a compatibility adapter for older

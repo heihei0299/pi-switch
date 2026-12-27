@@ -48,11 +48,17 @@ type Upstream struct {
 
 // UnmarshalJSON keeps missing, null, and empty exposure distinct at the input edge.
 func (u *Upstream) UnmarshalJSON(data []byte) error {
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return err
+	isNull, scanned := jsonFieldIsNull(data, "exposedModels")
+	if !scanned {
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(data, &raw); err != nil {
+			return err
+		}
+		if v, ok := raw["exposedModels"]; ok {
+			isNull = bytes.Equal(bytes.TrimSpace(v), []byte("null"))
+		}
 	}
-	if v, ok := raw["exposedModels"]; ok && bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
+	if isNull {
 		return fmt.Errorf("exposedModels must not be null")
 	}
 	type upstreamAlias Upstream

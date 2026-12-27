@@ -55,6 +55,7 @@ func TestScanCachedRefreshesExpiredSnapshotInBackground(t *testing.T) {
 	if got := ScanCached(); len(got) != 1 {
 		t.Fatalf("initial scan found %d sessions, want 1", len(got))
 	}
+	initialVersion := ScanCachedVersion()
 
 	secondPath := filepath.Join(dir, "second.jsonl")
 	second := `{"type":"session","id":"second","cwd":"/tmp/project","timestamp":"2026-09-07T21:00:01Z"}
@@ -77,6 +78,9 @@ func TestScanCachedRefreshesExpiredSnapshotInBackground(t *testing.T) {
 	for time.Now().Before(deadline) {
 		if refreshed := ScanCached(); len(refreshed) == 2 {
 			if _, ok := refreshed["second"]; ok {
+				if ScanCachedVersion() <= initialVersion {
+					t.Fatal("background refresh did not advance the snapshot generation")
+				}
 				return
 			}
 		}

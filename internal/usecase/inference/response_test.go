@@ -73,3 +73,48 @@ func TestProcessNonStreamResponseReportsConversionDecodeErrors(t *testing.T) {
 		t.Fatalf("conversion error = %v", err)
 	}
 }
+
+func TestProcessNonStreamResponsePreservesJSONMapSemantics(t *testing.T) {
+	plan, err := protocol.PlanRequest("chat", protocol.OpenAIResponses, "auto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared := PreparedRequest{
+		Model:        "gpt-4o-mini",
+		ProtocolPlan: plan,
+		ModelEntry: &provider.ModelEntry{Cost: &provider.ModelCost{
+			Input: 3, Output: 15,
+		}},
+	}
+	raw := []byte(`{"id":"first","id":"second","output":[{"type":"message","content":[{"type":"output_text","text":"hello"}]}],"usage":{"input_tokens":10,"input_tokens":20,"output_tokens":2,"input_tokens_details":{"cached_tokens":0}}}`)
+	result, err := processNonStreamResponse(prepared, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body map[string]interface{}
+	if err := json.Unmarshal(result.Body, &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["id"] != "second" {
+		t.Fatalf("converted id = %v, want second", body["id"])
+	}
+	if result.Usage == nil || result.Usage.PromptTokens != 20 || result.Usage.CompletionTokens != 2 {
+		t.Fatalf("usage = %+v, want 20 prompt and 2 completion tokens", result.Usage)
+	}
+	if result.Cost == nil || math.Abs(*result.Cost-0.00009) > 1e-12 {
+		t.Fatalf("cost = %v, want 0.00009", result.Cost)
+	}
+
+	raw = []byte("{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"a\xffb\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}")
+	result, err = processNonStreamResponse(prepared, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(result.Body, &body); err != nil {
+		t.Fatal(err)
+	}
+	content := body["choices"].([]interface{})[0].(map[string]interface{})["message"].(map[string]interface{})["content"]
+	if content != "a\ufffdb" {
+		t.Fatalf("converted content = %q, want replacement character", content)
+	}
+}

@@ -166,7 +166,14 @@ func ParseConfig(b []byte) (PiSwitchConfig, error) {
 }
 
 func LoadConfigAtPath(path string) (PiSwitchConfig, string, error) {
-	return fileconfig.New(path, DefaultConfig).Load()
+	return loadConfigAtPathCached(path, true)
+}
+
+// LoadConfigAtPathReadOnly returns the cached configuration without a deep
+// copy. The caller must only read the result; handlers that hold or mutate a
+// configuration must use LoadConfigAtPath instead.
+func LoadConfigAtPathReadOnly(path string) (PiSwitchConfig, string, error) {
+	return loadConfigAtPathCached(path, false)
 }
 
 // MergeHeaders preserves the existing config package entry point.
